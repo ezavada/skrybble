@@ -13,6 +13,23 @@ function test(name,fn) { try {fn();passed++;console.log('PASS '+name);} catch(e)
 const near=(a,b)=>assert.ok(Math.abs(a-b)<.001,`${a} != ${b}`);
 const surface=pdg.gfx.createOffscreenPort(new pdg.Rect(900,700));
 const controller=new DrawingController({getEventManager:()=>pdg.evt},surface);
+// Exercise normalized PDG input, rather than duplicating platform keycode tables.
+function inputKey(c,code,down,modifiers=0) {
+    c.shortcuts.syncMode();
+    pdg.getInputManager().feed({kind:'key',code,down,modifiers});
+    return down?c.doKeyDown({keyCode:code}):c.doKeyUp({keyCode:code});
+}
+function pressShortcut(c,event) {
+    const char=String.fromCharCode(event.unicode).toUpperCase();
+    const code=event.code || ({27:'Escape',32:'Space',48:'Digit0',92:'Backslash',63:'Slash',
+        28:'ArrowLeft',29:'ArrowRight',30:'ArrowUp',31:'ArrowDown',9:'Tab',127:'Delete',8:'Backspace',43:'Equal',61:'Equal',45:'Minus'}[event.unicode] || 'Key'+char);
+    const mods=(event.shift?1:0)|(event.ctrl?2:0)|(event.alt?4:0)|(event.meta?8:0);
+    const keys=[[event.shift,'ShiftLeft'],[event.ctrl,'ControlLeft'],[event.alt,'AltLeft'],[event.meta,'MetaLeft']].filter(([held])=>held).map(([,key])=>key);
+    for(const key of keys)inputKey(c,key,true,mods);
+    inputKey(c,code,true,mods);c.doKeyPress(event);inputKey(c,code,false,mods);
+    for(const key of keys.reverse())inputKey(c,key,false,0);
+}
+
 
 test('camera round trips and pointer anchored zoom',()=> {
     const nav=new CanvasNavigation();nav.setViewport(new pdg.Rect(0,50,600,650));
@@ -33,19 +50,21 @@ test('page-edge zoom preserves focus through repeated zoom, viewport sync and li
         assert.strictEqual(nav.contains({x:1025,y:512}),false);
     }
 });
-test('all zoom inputs prioritize selected bounds, then cursor, then viewport center',()=> {
+test('zoom outside selected bounds focuses selection, then falls back to cursor and viewport center',()=> {
     const getMouse=pdg.gfx.getMouse;
     const original=controller.drawing;
     try {
         controller.drawing=new Drawing();
-        const a=new Shape.Rectangle(50,100,80,40),b=new Shape.Rectangle(900,850,100,60);
+        const a=new Shape.Rectangle(300,300,80,40),b=new Shape.Rectangle(600,600,100,60);
         a.selected=b.selected=true;
         controller.drawing.addShape(a);controller.drawing.addShape(b);
-        const focus={x:525,y:505},cursor=new pdg.Point(200,200);
+        const focus={x:500,y:480},cursor=new pdg.Point(200,200);
         pdg.gfx.getMouse=()=>cursor;
+        controller.navigation.setViewport(controller.backgroundView.getViewArea());
         controller.navigation.reset();
         for(const zoom of [()=>controller.doScrollWheel({ctrl:true,vertDelta:-2,mousePos:cursor}),
-            ()=>controller.handleKeyPress({unicode:122}),()=>controller.handleKeyPress({unicode:90,shift:true})]) {
+            ()=>pressShortcut(controller,{unicode:122}),()=>pressShortcut(controller,{unicode:90,shift:true})]) {
+            controller.navigation.reset();
             const before=controller.navigation.toView(focus);zoom();
             const after=controller.navigation.toView(focus);near(after.x,before.x);near(after.y,before.y);
         }
@@ -56,6 +75,50 @@ test('all zoom inputs prioritize selected bounds, then cursor, then viewport cen
         const center=controller.backgroundView.getViewArea().centerPoint();
         const anchor=controller.navigationAnchor(new pdg.Point(0,0));near(anchor.x,center.x);near(anchor.y,center.y);
     } finally {controller.drawing=original;pdg.gfx.getMouse=getMouse;controller.navigation.reset();}
+});
+test('magnifier always anchors the clicked point outside selected bounds, including zoom out',()=> {
+    const original=controller.drawing,tool=controller.toolManager.getCurrentTool();
+    try {
+        controller.drawing=new Drawing();
+        const shape=new Shape.Rectangle(500,500,100,100);shape.selected=true;controller.drawing.addShape(shape);
+        controller.toolManager.setTool('zoom');
+        for(const flags of [{},{shift:true},{alt:true},{ctrl:true},{rightButton:true,buttonNumber:1}]) {
+            controller.navigation.setViewport(controller.backgroundView.getViewArea());controller.navigation.reset();
+            const point=new pdg.Point(200,200),world=controller.navigation.toWorld(point);
+            controller.onMouseDown({mousePos:point,...flags});controller.onMouseUp({mousePos:point,...flags});
+            const after=controller.navigation.toView(world);near(after.x,point.x);near(after.y,point.y);
+            near(controller.navigation.camera.getZoom(),Object.keys(flags).length ? .8 : 1.25);
+        }
+    } finally {
+        controller.drawing=original;controller.toolManager.setTool(tool);controller.navigation.reset();
+        controller.updateCursor({shift:false,alt:false,ctrl:false,rightButton:false});
+    }
+});
+test('wheel, magnifier and keyboard zoom follow the cursor inside single and combined selection bounds',()=> {
+    const getMouse=pdg.gfx.getMouse,original=controller.drawing;
+    const tool=controller.toolManager.getCurrentTool();
+    try {
+        for(const multiple of [false,true]) {
+            controller.drawing=new Drawing();
+            const a=new Shape.Rectangle(300,300,300,300);a.rotation=.3;a.selected=true;
+            controller.drawing.addShape(a);
+            if(multiple){const b=new Shape.Rectangle(650,400,50,50);b.selected=true;controller.drawing.addShape(b);}
+            for(const zoom of [point=>controller.doScrollWheel({vertDelta:-2,mousePos:point}),
+                point=>{controller.toolManager.setTool('zoom');controller.handleMouseDown({mousePos:point});controller.handleMouseUp({mousePos:point});},
+                ()=>pressShortcut(controller,{unicode:122}),()=>pressShortcut(controller,{unicode:90,shift:true})]) {
+                controller.navigation.reset();controller.navigation.pan(20,-15);
+                // For multiple selections this point is in the gap between objects.
+                const focus=multiple?{x:625,y:450}:{x:400,y:420};
+                const cursor=controller.navigation.toView(focus);pdg.gfx.getMouse=()=>cursor;
+                assert.ok(controller.backgroundView.pointInViewArea(cursor));
+                zoom(cursor);const after=controller.navigation.toView(focus);
+                near(after.x,cursor.x);near(after.y,cursor.y);
+            }
+        }
+    } finally {
+        controller.drawing=original;pdg.gfx.getMouse=getMouse;
+        controller.toolManager.setTool(tool);controller.navigation.reset();
+    }
 });
 test('camera drawing restores reusable attributes, including when rendering throws',()=> {
     const nav=new CanvasNavigation();nav.setViewport(new pdg.Rect(900,700));
@@ -117,13 +180,13 @@ test('desktop-sized windows pan through MVC capture even when the whole page fit
     try {
         for(const space of [false,true]) {
             c.navigation.reset();c.toolManager.setTool(space ? 'select' : 'pan');
-            if(space) {c.doKeyDown({keyCode:49});c.doKeyPress({unicode:32});}
+            if(space)inputKey(c,'Space',true);
             c.onMouseDown({mousePos:new pdg.Point(800,550),lastClickElapsed:1000});
             c.onMouseMove({mousePos:new pdg.Point(900,650)});
             c.onMouseUp({mousePos:new pdg.Point(900,650)});
             near(c.navigation.camera.getLocation().x,412);near(c.navigation.camera.getLocation().y,412);
             assert.strictEqual(c.panPosition,null);assert.strictEqual(c.drawing.getShapeCount(),0);
-            if(space)c.doKeyUp({keyCode:49});
+            if(space)inputKey(c,'Space',false);
         }
         c.navigation.reset();
         c.drawing.addShape(new Shape.Rectangle(500,500,24,24,'red',null,0));
@@ -168,9 +231,9 @@ test('browser wheel bridge suppresses duplicate native wheel navigation',()=> {
     } finally {controller.removeBrowserWheel=bridge;}
 });
 test('keyboard zoom works in both directions and reset restores the view',()=> {
-    controller.navigation.reset();controller.doKeyPress({unicode:122});near(controller.navigation.camera.getZoom(),1.25);
-    controller.doKeyPress({unicode:90,shift:true});near(controller.navigation.camera.getZoom(),1);
-    controller.navigation.pan(20,20);controller.doKeyPress({unicode:48,meta:true});
+    controller.navigation.reset();pressShortcut(controller,{unicode:122});near(controller.navigation.camera.getZoom(),1.25);
+    pressShortcut(controller,{unicode:90,shift:true});near(controller.navigation.camera.getZoom(),1);
+    controller.navigation.pan(20,20);pressShortcut(controller,{unicode:48,meta:true});
     near(controller.navigation.camera.getLocation().x,512);near(controller.navigation.camera.getZoom(),1);
 });
 test('group dragging retains artwork and child coordinates',()=> {
@@ -216,9 +279,81 @@ test('text editing commits as one undo action, cancel and unicode backspace',()=
 test('selection pulse and notification finish without wall-clock timers',()=> {
     const view=controller.backgroundView;view.startSelectionPulse();view.animate(.1);
     assert.ok(view.selectionAppearance.getLineOpacity()<1);view.stopSelectionPulse();
-    controller.showSaveMessage('Saved');view.animate(1.75);
+    controller.showSaveMessage('Saved');view.animate(4.99);
+    near(view.notificationAppearance.getFillOpacity(),1);
+    assert.strictEqual(controller.getSaveMessage(),'Saved');
+    view.animate(.26);
     assert.ok(view.notificationAppearance.getFillOpacity()<1);
     view.animate(.5);assert.strictEqual(controller.getSaveMessage(),null);
+});
+test('Escape dismisses success and error messages, and replacement messages restart their duration',()=> {
+    const view=controller.backgroundView;
+    for(const message of ['Saved','Open failed']) {
+        controller.showSaveMessage(message);view.animate(4);
+        controller.showSaveMessage(message);view.animate(4.99);
+        assert.strictEqual(controller.getSaveMessage(),message);
+        near(view.notificationAppearance.getFillOpacity(),1);
+        pressShortcut(controller,{unicode:27});
+        assert.strictEqual(controller.getSaveMessage(),null);
+        assert.strictEqual(view._notificationMessage,null);
+        near(view.notificationAppearance.getFillOpacity(),0);
+    }
+    const text=new Shape.Text(40,40,'Editing');controller.beginTextEdit(text);
+    controller.showSaveMessage('Saved');controller.doKeyPress({unicode:27});
+    assert.strictEqual(controller.getSaveMessage(),null);assert.ok(controller.textEdit);
+    controller.commitTextEdit(true);
+});
+test('polygon transparency survives slider preview, accept, reopen, cancel, undo, clipboard and drawing formats',()=>withInputController(c=> {
+    const Tools=require('../tools'),Colors=require('../colors'),importer=require('../pdg-drawing-import');
+    const shape=new Shape.Polygon([{x:100,y:100},{x:240,y:100},{x:240,y:240},{x:100,y:240}],'red','blue',2);
+    shape.selected=true;c.drawing.addShape(shape);
+    c.openColorPicker(Tools.TOOLS.FILL_COLOR);let picker=c.colorPickerController;
+    picker.alphaSlider.onValueChanged(.5);assert.strictEqual(shape.fillColor,'#ff000080');
+    picker.drawViews(c.port,0); // Includes the alpha knob and color label.
+    picker.accept();assert.strictEqual(shape.fillColor,'#ff000080');assert.ok(c.recentColors.includes('#ff000080'));
+    const port=pdg.gfx.createOffscreenPort(new pdg.Rect(300,300));
+    try {
+        const pixel=()=>{port.clear();port.drawRect(new pdg.Rect(300,300),new pdg.Attributes().fillColor('blue'));
+            shape.selected=false;shape.draw(port);shape.selected=true;return new pdg.Image(port).getPixel(170,170);};
+        const half=pixel();near(half.red,128/255);near(half.blue,127/255);
+        c.openColorPicker(Tools.TOOLS.FILL_COLOR);picker=c.colorPickerController;near(picker.currentColor.a,128/255);
+        picker.alphaSlider.onValueChanged(0);near(pixel().blue,1);picker.cancel();assert.strictEqual(shape.fillColor,'#ff000080');
+        c.copySelectedShapes();c.pasteShapes();assert.strictEqual(c.drawing.getShapes().at(-1).fillColor,'#ff000080');
+        c.undo();c.undo();assert.strictEqual(c.drawing.getShapes()[0].fillColor,'red');
+        c.redo();assert.strictEqual(c.drawing.getShapes()[0].fillColor,'#ff000080');
+        for(const [fillColor,strokeColor] of [['#ff000080','#0000ff40'],['#00000000','#00000000']]) {
+            const original=new Shape.Polygon(shape.points,fillColor,strokeColor,2);
+            const data=c.drawing.serializeShape(original),restored=c.drawing.deserializeShape(data.type,JSON.parse(JSON.stringify(data)));
+            assert.strictEqual(restored.fillColor,fillColor);assert.strictEqual(restored.strokeColor,strokeColor);
+            const bytes=importer.exportBinary([original]),document=importer.fromBinary(bytes);
+            assert.strictEqual(document.shapes[0].type,'Polygon');assert.strictEqual(document.shapes[0].data.fillColor,fillColor);
+            assert.strictEqual(document.shapes[0].data.strokeColor,strokeColor);
+            const native=importer.decodeNative(bytes).getElement(0).getAttributes();
+            near(native.getFillColor().alpha,Colors.toColor(fillColor).alpha);near(native.getLineColor().alpha,Colors.toColor(strokeColor).alpha);
+        }
+    } finally {pdg.gfx.closeGraphicsPort(port);}
+}));
+test('notifications use natural-size text, red errors, green success and wrapped long messages',()=> {
+    const view=controller.backgroundView,port=pdg.gfx.createOffscreenPort(new pdg.Rect(600,300));
+    try {
+        for(const error of [false,true]) {
+            if(error)controller.showErrorMessage('Open failed');else controller.showSaveMessage('Saved');
+            port.clear();view.drawNotification(port,new pdg.Rect(600,300),'notification-test');
+            const rect=view._notificationRect,image=new pdg.Image(port),bg=image.getPixel(Math.round(rect.left+12),150);
+            assert.ok(error ? bg.red>bg.green*2 : bg.green>bg.red*2);
+            let top=Infinity,bottom=-Infinity;
+            for(let y=Math.floor(rect.top);y<rect.bottom;y++)for(let x=Math.floor(rect.left);x<rect.right;x++) {
+                const pixel=image.getPixel(x,y);
+                if(pixel.red>.9 && pixel.green>.9 && pixel.blue>.9){top=Math.min(top,y);bottom=Math.max(bottom,y);}
+            }
+            assert.ok(bottom-top>5 && bottom-top<24,`Expected natural 18px text, got ${bottom-top}px`);
+        }
+        controller.showErrorMessage('Open failed: '+ 'very-long-drawing-name'.repeat(20));
+        view.drawNotification(port,new pdg.Rect(600,300),'notification-long');
+        assert.ok(view._notificationLines.length>1);
+        assert.ok(view._notificationRect.left>=0 && view._notificationRect.right<=600);
+        assert.ok(view._notificationLines.every(line=>port.getTextWidth(line.text,18)<=536));
+    } finally {controller.dismissMessage();pdg.gfx.closeGraphicsPort(port);}
 });
 test('width popup uses captured release then clickable option',()=> {
     let accepted=null;
@@ -261,6 +396,7 @@ test('canvas and retained help and notification render under zoom',()=> {
     const cached=controller.backgroundView._helpImage;controller.drawViews(surface,3);
     assert.strictEqual(controller.backgroundView._helpImage,cached);
     controller.showHelp=false;controller.showSaveMessage('Saved');controller.backgroundView.drawSelf(surface,4);
+    controller.dismissMessage();
 });
 test('retained text updates its native element without replacing artwork',()=> {
     const text=new Shape.Text(20,20,'Before');const art=text.getArtwork();
@@ -311,11 +447,9 @@ test('text and translated groups save/load, with legacy documents accepted',()=>
         near(restored.x,17);near(restored.y,19);assert.strictEqual(restored.children[0].text,'Portable text');
     } finally {if(fs.existsSync(file))fs.unlinkSync(file);controller.currentFilename=null;}
 });
-test('physical Space key releases on every runtime key code',()=> {
-    for(const keyCode of [49,32,44]) {
-        controller.doKeyDown({keyCode});controller.handleKeyPress({unicode:32});
-        assert.ok(controller.spaceHeld);controller.doKeyUp({keyCode});assert.ok(!controller.spaceHeld);
-    }
+test('normalized Space action releases without a KeyPress event',()=> {
+    inputKey(controller,'Space',true);assert.ok(controller.spaceHeld);
+    inputKey(controller,'Space',false);assert.ok(!controller.spaceHeld);
 });
 test('canvas gestures use world coordinates after zoom and pan',()=> {
     const Tools=require('../tools');controller.navigation.reset();
@@ -358,7 +492,7 @@ test('2x toolbar downsampling produces partial edge coverage',()=> {
     assert.ok(partial>10,`Expected antialiased edge pixels, got ${partial}`);
 });
 test('canvas rendering clips artwork to fixed page bounds',()=> {
-    controller.backgroundView.animate(3);
+    controller.backgroundView.animate(6);
     controller.navigation.camera.setZoom(.25);controller.navigation.constrain();
     controller.drawing.clearShapes();controller.drawing.addShape(new Shape.Rectangle(-500,-500,2024,2024,'red',null,0));
     surface.clear();controller.backgroundView.drawSelf(surface,10);const image=new pdg.Image(surface);
@@ -380,7 +514,7 @@ test('Escape cancels text, returns to Select, and leaves input usable',()=> {
     const Tools=require('../tools');controller.drawing.clearShapes();
     controller.toolManager.setTool(Tools.TOOLS.TEXT);
     controller.beginTextEdit(new Shape.Text(50,50,''),true);controller.handleTextKey({unicode:88});
-    controller.doKeyPress({unicode:27});assert.strictEqual(controller.textEdit,null);
+    pressShortcut(controller,{unicode:27});assert.strictEqual(controller.textEdit,null);
     assert.strictEqual(controller.toolManager.getCurrentTool(),Tools.TOOLS.SELECT);
     assert.strictEqual(controller.drawing.getShapeCount(),0);assert.strictEqual(controller.selectedShape,null);
     controller.toolManager.setTool(Tools.TOOLS.LINE);
@@ -392,10 +526,10 @@ test('Escape from an incomplete polygon cancels; a triangle finishes and renders
     const Tools=require('../tools');controller.drawing.clearShapes();
     const start=()=> {controller.toolManager.setTool(Tools.TOOLS.POLY);controller.toolManager.startDrawing(100,100);
         controller.toolManager.updateDrawing(200,100);controller.toolManager.addPointToShape(200,100);};
-    start();controller.doKeyPress({unicode:27});assert.strictEqual(controller.drawing.getShapeCount(),0);
+    start();pressShortcut(controller,{unicode:27});assert.strictEqual(controller.drawing.getShapeCount(),0);
     assert.strictEqual(controller.toolManager.getCurrentTool(),Tools.TOOLS.SELECT);
     start();controller.toolManager.updateDrawing(200,200);controller.toolManager.addPointToShape(200,200);
-    controller.doKeyPress({unicode:27});assert.strictEqual(controller.drawing.getShapeCount(),1);
+    pressShortcut(controller,{unicode:27});assert.strictEqual(controller.drawing.getShapeCount(),1);
     assert.strictEqual(controller.drawing.getShapes()[0].points.length,3);
     assert.ok(!controller.toolManager.isCurrentlyDrawing());controller.backgroundView.drawSelf(surface,100);
 });
@@ -542,7 +676,7 @@ test('Illustrator tool keys select tools and shifted keys resolve without collis
     controller.commitTextEdit(true);
     for(const [unicode,shift,tool] of [[86,false,'select'],[72,false,'pan'],[92,false,'line'],[78,false,'freehand'],
         [80,false,'bezier'],[80,true,'poly'],[76,false,'oval'],[76,true,'circle'],[77,false,'rect'],[84,false,'text']]) {
-        controller.doKeyPress({unicode,shift});assert.strictEqual(controller.toolManager.currentTool,tool);
+        pressShortcut(controller,{unicode,shift});assert.strictEqual(controller.toolManager.currentTool,tool);
     }
     controller.toolManager.setTool('select');
 });
@@ -606,8 +740,8 @@ test('handle hit areas remain six screen pixels through zoom',()=> {
 });
 test('stationary Shift press and release immediately constrain drawing, movement, rotation, and points',()=> {
     const port=pdg.gfx.createOffscreenPort(new pdg.Rect(900,700)),c=new DrawingController({getEventManager:()=>pdg.evt},port);
-    const down=()=>c.doKeyDown({keyCode:pdg.keyCode_LeftShift || 56});
-    const up=()=>c.doKeyUp({keyCode:pdg.keyCode_LeftShift || 56});
+    const down=()=>inputKey(c,'ShiftLeft',true,1);
+    const up=()=>inputKey(c,'ShiftLeft',false);
     const move=(x,y)=>c.handleMouseMove({mousePos:c.navigation.toView({x,y})});
     try {
         c.toolManager.setTool('rect');
@@ -728,12 +862,12 @@ test('magnifier zooms out once for right, Shift, Option and Control clicks throu
     controller.onMouseDown({mousePos:textPoint,lastClickElapsed:1000,rightButton:true,buttonNumber:1});
     controller.onMouseUp({mousePos:textPoint,rightButton:true,buttonNumber:1});near(controller.navigation.camera.getZoom(),.8);
     assert.strictEqual(controller.textEdit,null);controller.drawing.clearShapes();
-    for(const key of [pdg.keyCode_LeftShift,pdg.keyCode_LeftAlt,pdg.keyCode_LeftControl]) {
-        controller.navigation.reset();controller.doKeyDown({keyCode:key});
+    for(const key of ['ShiftLeft','AltLeft','ControlLeft']) {
+        controller.navigation.reset();inputKey(controller,key,true);
         assert.strictEqual(controller.updateCursor({mousePos:new pdg.Point(450,350)}),'zoom-out');
         controller.onMouseDown({mousePos:new pdg.Point(450,350),lastClickElapsed:1000});
         controller.onMouseUp({mousePos:new pdg.Point(450,350)});near(controller.navigation.camera.getZoom(),.8);
-        controller.doKeyUp({keyCode:key});
+        inputKey(controller,key,false);
         assert.strictEqual(controller.updateCursor({shift:false,alt:false,ctrl:false,rightButton:false}),'zoom-in');
     }
     controller.navigation.reset();controller.toolManager.setTool('select');controller.updateCursor();
@@ -794,6 +928,143 @@ test('toolbar hover and press produce distinct rendered backgrounds and release 
     controller.onMouseUp({mousePos:new pdg.Point(r.right+10,r.bottom+10)});assert.strictEqual(palette.pressedTool,null);
     assert.ok(!palette.hoverTool);controller.toolManager.setTool('select');controller.updateToolSelection('select');
 });
+
+function withInputController(fn) {
+    const port=pdg.gfx.createOffscreenPort(new pdg.Rect(900,700));
+    const c=new DrawingController({getEventManager:()=>pdg.evt},port);
+    try {fn(c);} finally {c.destroy();pdg.getInputManager().feed({kind:'focusLost'});pdg.gfx.closeGraphicsPort(port);}
+}
+test('input actions give command chords precedence and consume the matching Unicode event once',()=>withInputController(c=> {
+    const calls=[];
+    c.pasteShapes=()=>calls.push('paste');c.redo=()=>calls.push('redo');c.saveAs=()=>calls.push('saveAs');
+    pressShortcut(c,{unicode:86,ctrl:true});assert.strictEqual(c.toolManager.currentTool,'select');
+    pressShortcut(c,{unicode:90,meta:true,shift:true});pressShortcut(c,{unicode:83,ctrl:true,shift:true});
+    assert.deepStrictEqual(calls,['paste','redo','saveAs']);
+    near(c.navigation.camera.getZoom(),1);
+}));
+test('action-held keys aggregate both sides and focus loss clears pan and cursor state',()=>withInputController(c=> {
+    inputKey(c,'ShiftLeft',true,1);inputKey(c,'ShiftRight',true,1);inputKey(c,'ShiftLeft',false,1);
+    assert.ok(c.inputState.shift);inputKey(c,'ShiftRight',false);assert.ok(!c.inputState.shift);
+    inputKey(c,'Space',true);c.panPosition={x:200,y:200};
+    assert.ok(c.spaceHeld);pdg.getInputManager().feed({kind:'focusLost'});c.shortcuts.poll();
+    assert.ok(!c.spaceHeld);assert.strictEqual(c.panPosition,null);
+    assert.ok(!c.inputState.shift && !c.inputState.alt && !c.inputState.control);
+    inputKey(c,'Space',false);inputKey(c,'Space',true);assert.ok(c.spaceHeld);inputKey(c,'Space',false);
+}));
+test('text context preserves Unicode and Space without activating canvas shortcuts',()=>withInputController(c=> {
+    const shape=new Shape.Text(100,100,'x');c.beginTextEdit(shape,true);
+    inputKey(c,'Space',true);c.doKeyPress({unicode:32});assert.ok(!c.spaceHeld);
+    pressShortcut(c,{unicode:86});assert.ok(c.textEdit);assert.ok(shape.text.includes('V'));
+    c.commitTextEdit();c.shortcuts.poll();assert.ok(!c.spaceHeld);
+    inputKey(c,'Space',false);inputKey(c,'Space',true);assert.ok(c.spaceHeld);inputKey(c,'Space',false);
+}));
+test('picker context blocks tools, routes Escape, then rearms canvas shortcuts',()=>withInputController(c=> {
+    c.openFontPicker(14);c.shortcuts.syncMode();
+    pressShortcut(c,{unicode:77});assert.ok(c.fontPickerController);assert.strictEqual(c.toolManager.currentTool,'select');
+    pressShortcut(c,{unicode:27});assert.strictEqual(c.fontPickerController,null);
+    pressShortcut(c,{unicode:77});assert.strictEqual(c.toolManager.currentTool,'rect');
+}));
+test('focus loss while a shortcut opens a picker cannot swallow fresh picker text',()=>withInputController(c=> {
+    inputKey(c,'KeyF',true);c.doKeyPress({unicode:70});assert.ok(c.colorPickerController);
+    pdg.getInputManager().feed({kind:'focusLost'});c.shortcuts.poll();
+    let typed=0;c.colorPickerController.doKeyPress=()=>{typed++;return true;};
+    inputKey(c,'KeyF',false);inputKey(c,'KeyF',true);c.doKeyPress({unicode:70});
+    assert.strictEqual(typed,1);inputKey(c,'KeyF',false);c.colorPickerController.cancel();
+}));
+test('nudge actions preserve OS repeat and Shift precision without repeating on modifier changes',()=>withInputController(c=> {
+    const rect=new Shape.Rectangle(100,100,20,20);rect.selected=true;c.drawing.addShape(rect);
+    inputKey(c,'ArrowRight',true);near(rect.x,110);
+    inputKey(c,'ArrowRight',true);near(rect.x,120);
+    inputKey(c,'ShiftLeft',true,1);near(rect.x,120);
+    inputKey(c,'ArrowRight',true,1);near(rect.x,121);
+    inputKey(c,'ArrowRight',false,1);inputKey(c,'ShiftLeft',false);
+    assert.strictEqual(c.undoStack.length,1);
+}));
+test('held command shortcuts retain OS repeat without executing again on Unicode KeyPress',()=>withInputController(c=> {
+    let undone=0;c.undo=()=>undone++;
+    inputKey(c,'ControlLeft',true,2);inputKey(c,'KeyZ',true,2);c.doKeyPress({unicode:122,ctrl:true});
+    assert.strictEqual(undone,1);
+    inputKey(c,'KeyZ',true,2);c.doKeyPress({unicode:122,ctrl:true});assert.strictEqual(undone,2);
+    inputKey(c,'KeyZ',false,2);inputKey(c,'ControlLeft',false);
+}));
+test('adding a command modifier to a held zoom key does not invent an undo press',()=>withInputController(c=> {
+    let undone=0;c.undo=()=>undone++;
+    inputKey(c,'KeyZ',true);near(c.navigation.camera.getZoom(),1.25);
+    inputKey(c,'ControlLeft',true,2);assert.strictEqual(undone,0);
+    inputKey(c,'KeyZ',false,2);inputKey(c,'ControlLeft',false);
+}));
+
+test('selection readout shows intrinsic dimensions, line length and circle radius without mutating geometry',()=> {
+    const readout=require('../selection-readout');
+    assert.strictEqual(readout([]),'');
+    const line=new Shape.Line(1,2,4,6);line.rotation=1;
+    assert.strictEqual(readout([line]),'Line · 2pts · length 5 px');
+    assert.strictEqual(readout([new Shape.Circle(20,20,12.25)]),'Circle · radius 12.3 px');
+    const rect=new Shape.Rectangle(40,50,80,30);rect.rotation=Math.PI/4;
+    assert.strictEqual(readout([rect]),'Rectangle · W 80 × H 30 px');
+    near(rect.rotation,Math.PI/4);rect.width=90.25;
+    assert.strictEqual(readout([rect]),'Rectangle · W 90.3 × H 30 px');
+    const oval=new Shape.Oval(50,50,20,10);oval.rotation=Math.PI/3;
+    assert.strictEqual(readout([oval]),'Oval · W 40 × H 20 px');
+    const group=new Shape.Group([new Shape.Rectangle(0,0,20,10)]);group.rotation=Math.PI/2;
+    assert.strictEqual(readout([group]),'Group · W 20 × H 10 px');
+    assert.strictEqual(readout([new Shape.Rectangle(0,0,20,10),new Shape.Rectangle(30,40,20,10)]),
+        '2 entities · W 50 × H 50 px');
+});
+test('selection measurements render above the zoom readout and remain unchanged by navigation',()=>withInputController(c=> {
+    const rect=new Shape.Rectangle(100,100,80,30);rect.selected=true;c.drawing.addShape(rect);
+    const texts=[];
+    const port=new Proxy(c.port,{get:(target,key)=>key==='drawText'?(text,...args)=>{
+        texts.push({text,point:args[0]});return target.drawText(text,...args);
+    }:typeof target[key]==='function'?target[key].bind(target):target[key]});
+    for(const zoom of [.5,2]) {
+        c.navigation.camera.setZoom(zoom);c.navigation.pan(20,30);
+        texts.length=0;c.backgroundView.drawSelf(port,0);
+        const measure=texts.find(item=>item.text==='Rectangle · W 80 × H 30 px');
+        assert.ok(measure);assert.strictEqual(measure.point.y,c.backgroundView.getViewArea().bottom-26);
+        assert.ok(texts.some(item=>item.text.includes('1024 × 1024')));
+    }
+}));
+test('line drags use actual document dimensions on tall, wide and smaller canvases after zoom and pan',()=>withInputController(c=> {
+    for(const [width,height] of [[1600,2000],[600,800]]) {
+        c.navigation.setCanvas(width,height);
+        for(const zoom of [.25,1,2]) {
+            c.navigation.camera.setZoom(zoom);c.navigation.pan(20,30);
+            c.toolManager.setTool('line');
+            c.handleMouseDown({mousePos:c.navigation.toView({x:100,y:100})});
+            c.handleMouseMove({mousePos:c.navigation.toView({x:width-10,y:height-10})});
+            near(c.toolManager.currentShape.x2,width-10);near(c.toolManager.currentShape.y2,height-10);
+            c.handleMouseMove({mousePos:c.navigation.toView({x:width+100,y:height+100})});
+            near(c.toolManager.currentShape.x2,width);near(c.toolManager.currentShape.y2,height);
+            c.handleMouseUp({mousePos:c.navigation.toView({x:width,y:height})});
+            const line=c.drawing.getShapes().at(-1);near(line.x2,width);near(line.y2,height);
+        }
+    }
+}));
+
+test('path readouts count vertices and curve anchors without tangent handles',()=> {
+    const readout=require('../selection-readout');
+    const polygon=new Shape.Polygon([{x:0,y:0},{x:38,y:0},{x:38,y:23}]);
+    assert.strictEqual(readout([polygon]),'Polygon · 3pts · W 38 × H 23 px');
+    const points=[{x:0,y:0},{x:10,y:10},{x:20,y:0}];
+    assert.ok(readout([new Shape.Spline([points[0],...points,points.at(-1)])]).startsWith('Spline · 3pts ·'));
+    assert.ok(readout([new Shape.BezierSpline(points)]).startsWith('Bezier spline · 3pts ·'));
+});
+test('selection overlay reuses idle handles and refreshes their pixels after edits, navigation and point selection',()=>withInputController(c=> {
+    const shape=new Shape.Polygon([{x:400,y:300},{x:550,y:300},{x:550,y:450}]);
+    shape.selected=true;c.drawing.addShape(shape);
+    let draws=0;const draw=shape.drawEndpoints;shape.drawEndpoints=function(port){draws++;return draw.call(this,port);};
+    const frame=()=>c.backgroundView.drawSelf(c.port,0);
+    frame();assert.strictEqual(draws,1);frame();assert.strictEqual(draws,1);
+    const point=c.navigation.toView(shape.points[0]),image=new pdg.Image(c.port,pdg.CopyPixels);
+    const pixel=image.getPixel(Math.round(point.x),Math.round(point.y));assert.ok(pixel.red>.8 && pixel.green<.2);
+    shape.points[0].x+=40;frame();assert.strictEqual(draws,2);
+    const after=new pdg.Image(c.port,pdg.CopyPixels).getPixel(Math.round(point.x),Math.round(point.y));
+    assert.ok(after.green>.2 || after.red<.8);
+    c.navigation.zoomAt(1.25,new pdg.Point(450,350));frame();assert.strictEqual(draws,3);
+    c.pointEditor.active=true;c.pointEditor.selection.set(shape,new Set(['a:0']));frame();assert.strictEqual(draws,4);
+    frame();assert.strictEqual(draws,4);
+}));
 
 controller.destroy();pdg.gfx.closeGraphicsPort(surface);
 console.log(`${passed} passed, ${failed} failed`);process.exit(failed ? 1 : 0);

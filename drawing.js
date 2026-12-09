@@ -7,6 +7,7 @@ class Drawing {
     constructor() {
         this.shapes = [];
         this.selectedShape = null;
+        this.boneEditor = new (require('./BoneEditor'))(this);
     }
 
     addShape(shape) {
@@ -31,6 +32,7 @@ class Drawing {
     }
 
     clearShapes() {
+        this.boneEditor = new (require('./BoneEditor'))(this);
         this.shapes = [];
         this.selectedShape = null;
     }
@@ -105,6 +107,7 @@ class Drawing {
                 shape.y += dy;
                 break;
             case 'Polygon':
+            case 'Polyline':
             case 'Spline':
             case 'BezierSpline':
                 shape.points.forEach(point => {
@@ -133,6 +136,8 @@ class Drawing {
 
         this.shapes = this.shapes.filter(shape => !selectedSet.has(shape));
         const group = new ShapeClasses.Group(selected);
+        const binding=selected[0].rigBone;
+        if(binding && selected.every(shape=>shape.rigBone===binding))group.rigBone=binding;
         group.selected = true;
         this.insertShape(insertionIndex, group);
         this.selectedShape = group;
@@ -159,6 +164,7 @@ class Drawing {
                     this.moveShape(child,rotated.x-childCenter.x,rotated.y-childCenter.y);
                     child.rotation=(child.rotation || 0)+shape.rotation;
                 }
+                if(shape.rigBone)child.rigBone=shape.rigBone;
                 child.selected = true;
                 replacement.push(child);
                 ungrouped.push(child);
@@ -251,7 +257,7 @@ class Drawing {
     }
 
     deserializeDocument(data) {
-        if (!data || !['skrbl-v0.0.3','skrbl-v0.0.4'].includes(data.fileFormat) ||
+        if (!data || !['skrbl-v0.0.3','skrbl-v0.0.4','skrbl-v0.0.5'].includes(data.fileFormat) ||
             !Array.isArray(data.imageData) || !Array.isArray(data.shapes)) {
             throw new Error('Unsupported or invalid file format');
         }
@@ -350,6 +356,7 @@ class Drawing {
                 }
                 break;
             case 'Polygon':
+            case 'Polyline':
             case 'Spline':
                 data = {
                     points: shape.points.map(point => ({ x: point.x, y: point.y })),
@@ -380,7 +387,10 @@ class Drawing {
                 return null;
         }
         
-        return { type: typeName, ...data };
+        return { type: typeName, ...data, ...(shape.rigBone ? {rigBone:shape.rigBone} : {}),
+            ...(shape.joinCorrections ? {joinCorrections:JSON.parse(JSON.stringify(shape.joinCorrections))} : {}),
+            ...(shape.fillGradient ? {fillGradient:JSON.parse(JSON.stringify(shape.fillGradient))} : {}),
+            ...(shape.blendMode ? {blendMode:shape.blendMode} : {}) };
     }
 
     deserializeShape(type, data, imageDataById = null) {
@@ -447,6 +457,9 @@ class Drawing {
                     data.fillColor, data.strokeColor, data.strokeWidth
                 );
                 break;
+            case 'Polyline':
+                shape = new ShapeClasses.Polyline(data.points,data.strokeColor,data.strokeWidth);
+                break;
             case 'BezierSpline':
                 shape = new ShapeClasses.BezierSpline(
                     data.points,
@@ -475,6 +488,10 @@ class Drawing {
             shape.rotation = data.rotation;
         }
         
+        if(shape && typeof data.rigBone==='string')shape.rigBone=data.rigBone;
+        if(shape && type==='Spline' && data.joinCorrections)shape.joinCorrections=JSON.parse(JSON.stringify(data.joinCorrections));
+        if(shape && data.fillGradient)shape.fillGradient=JSON.parse(JSON.stringify(data.fillGradient));
+        if(shape && ['Multiply','Screen'].includes(data.blendMode))shape.blendMode=data.blendMode;
         return shape;
     }
 }

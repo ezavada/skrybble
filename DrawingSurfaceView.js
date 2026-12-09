@@ -8,6 +8,8 @@
 
 const View = require('./index').View;
 const {cameraPort} = require('./rendering');
+const selectionReadout = require('./selection-readout');
+const SelectionOverlay = require('./SelectionOverlay');
 
 // -----------------------------------------------
 // Drawing Surface View
@@ -20,6 +22,13 @@ class DrawingSurfaceView extends View {
         super(controller, rect, binding);
         this.selectionAppearance = new pdg.AnimatedAttributes().lineColor(new pdg.Color('blue')).lineThickness(1);
         this.notificationAppearance = new pdg.AnimatedAttributes();
+        this.selectionOverlay=new SelectionOverlay();
+        // MVC View.animate advances this manual Scene, including standalone styles.
+        this._animationScene = new pdg.Scene();
+        this._animationScene.setManual(true);
+        this._animationScene.addAnimated(this);
+        this._animationScene.addAnimated(this.selectionAppearance);
+        this._animationScene.addAnimated(this.notificationAppearance);
     }
 
     doScrollWheel(event) { return this.controller.doScrollWheel(event); }
@@ -36,28 +45,47 @@ class DrawingSurfaceView extends View {
         a.playScript('skrybble-selection-pulse');
     }
     stopSelectionPulse() { this.selectionAppearance.cancelSchedule(); }
-    showNotification(message) {
+    showNotification(message, kind = 'success') {
         this._notificationMessage=message;
-        this._notificationDrawing=null;
+        this._notificationKind=kind;
+        this._notificationLayout=null;
         const a=this.notificationAppearance;
         a.cancelSchedule().fillOpacity(1).lineOpacity(1);
-        a.wait(1.5).andThen().changeFillOpacity(0,.5).changeLineOpacity(0,.5);
+        a.wait(5).changeFillOpacity(0,.5).changeLineOpacity(0,.5);
+    }
+    dismissNotification() {
+        this.notificationAppearance.cancelSchedule().fillOpacity(0).lineOpacity(0);
+        this._notificationMessage=null;
+        this._notificationLayout=null;
+        this.controller.saveMessage=null;
     }
     animate(seconds) {
         const changed=super.animate(seconds);
-        this.selectionAppearance.animate(seconds);
-        this.notificationAppearance.animate(seconds);
         this.controller.textEdit?.editor.animate(seconds);
         if (this._notificationMessage && this.notificationAppearance.getFillOpacity()<=0) {
             this._notificationMessage=null; this.controller.saveMessage=null;
         }
         return changed;
     }
+    destroy() {
+        this.selectionOverlay.destroy();
+        if (this._animationScene) {
+            this.selectionAppearance.cancelSchedule();
+            this.notificationAppearance.cancelSchedule();
+            this._animationScene.removeAnimated(this.selectionAppearance);
+            this._animationScene.removeAnimated(this.notificationAppearance);
+            this._animationScene.removeAnimated(this);
+            this._animationScene.dispose();
+            this._animationScene = null;
+        }
+        super.destroy();
+    }
     drawSelf(port, frameNum) {
         const area=this.getViewArea(), controller=this.controller;
         controller.navigation.setViewport(area);
         port.drawRect(area,new pdg.Attributes().fillColor(new pdg.Color('#d8dce2')));
-        const canvas=cameraPort(port,controller.navigation.camera);
+        const canvas=cameraPort(port,controller.navigation.camera),controlShapes=[];
+        canvas.drawShapeControls=shape=>controlShapes.push(shape);
         const page=new pdg.Rect(0,0,controller.navigation.width,controller.navigation.height);
         const savedClip=port.getClipRect();
         const a=controller.navigation.toView({x:0,y:0}), b=controller.navigation.toView({x:controller.navigation.width,y:controller.navigation.height});
@@ -65,9 +93,12 @@ class DrawingSurfaceView extends View {
         port.setClipRect(pageClip);
         try {
             canvas.drawRect(page,new pdg.Attributes().fillColor(new pdg.Color('white')));
-            for (const shape of controller.getDrawing().getShapes()) shape.draw(canvas);
+            for (const shape of controller.getDrawing().boneEditor.getShapesForDisplay()) shape.draw(canvas);
             const current=controller.getToolManager().getCurrentShape();
             if (current) current.draw(canvas);
+            this.selectionOverlay.draw(port,area,controller.navigation.camera,controlShapes,controller.pointEditor);
+            controller.pointEditor.draw(canvas,true);
+            controller.getDrawing().boneEditor.draw(canvas);
             if (controller.textEdit && controller.textEdit.isNew) controller.textEdit.shape.draw(canvas);
             if (controller.textEdit) controller.textEdit.editor.drawOverlay(canvas);
             if (controller.rubberBandActive) {
@@ -81,24 +112,43 @@ class DrawingSurfaceView extends View {
         } finally { port.setClipRect(savedClip); }
         // Retain static overlay geometry until the layout changes.
         const layout=[area.left,area.top,area.right,area.bottom].join(',');
-        if (this._notificationMessage) {
-            if (!this._notificationDrawing || this._notificationLayout!==layout) {
-                this._notificationDrawing=pdg.createDrawing();
-                const x=area.left+area.width()/2, y=area.top+area.height()/2;
-                const w=port.getTextWidth(this._notificationMessage,18)+40;
-                const rect=new pdg.Rect(x-w/2,y-30,x+w/2,y+30);
-                const bg=new pdg.AnimatedAttributes().fillColor(new pdg.Color(.2,.6,.2,.9)).roundedCorners(10);
-                const label=new pdg.AnimatedAttributes().textSize(18).textStyle(pdg.textStyle_Centered).fillColor(new pdg.Color('white'));
-                this._notificationStyles=[bg,label];
-                this._notificationDrawing.addRect(rect,bg).setLiveAttributes(bg);
-                this._notificationDrawing.addText(this._notificationMessage,rect,label).setLiveAttributes(label);
-                this._notificationLayout=layout;
-            }
-            for (const attrs of this._notificationStyles) attrs.fillOpacity(this.notificationAppearance.getFillOpacity());
-            port.drawDrawing(this._notificationDrawing,new pdg.Point(0,0),new pdg.Attributes());
-        }
-        port.drawText(controller.textEdit ? 'Type text · Enter to accept · Esc to cancel' : `${Math.round(controller.navigation.camera.getZoom()*100)}% · ${controller.navigation.width} × ${controller.navigation.height}`,
+        if (this._notificationMessage) this.drawNotification(port,area,layout);
+        const selected=controller.textEdit ? [controller.textEdit.shape]
+            : controller.getDrawing().getShapes().filter(shape=>shape.selected);
+        const readout=controller.pointEditor.active?`${selectionReadout(selected)} · ${controller.pointEditor.count()} points selected`:selectionReadout(selected);
+        if(readout)port.drawText(readout,new pdg.Point(area.left+8,area.bottom-26),
+            new pdg.Attributes().textSize(12).fillColor(new pdg.Color('#475569')));
+        port.drawText(controller.textEdit ? (controller.textEdit.boneName?'Bone name · Enter to accept · Esc to cancel':'Type text · Enter to accept · Esc to cancel') : `${Math.round(controller.navigation.camera.getZoom()*100)}% · ${controller.navigation.width} × ${controller.navigation.height}`,
             new pdg.Point(area.left+8,area.bottom-8),new pdg.Attributes().textSize(12).fillColor(new pdg.Color('#475569')));
+    }
+
+    drawNotification(port,area,layout) {
+        if(this._notificationLayout!==layout) {
+            const maxWidth=Math.max(1,area.width()-64),lines=[];
+            let line='';
+            for(const paragraph of this._notificationMessage.split('\n')) {
+                for(const word of paragraph.split(/\s+/)) {
+                    if(line && port.getTextWidth(line+' '+word,18)>maxWidth){lines.push(line);line='';}
+                    for(const char of (line?' ':'')+word) {
+                        if(line && port.getTextWidth(line+char,18)>maxWidth){lines.push(line);line='';}
+                        line+=char;
+                    }
+                }
+                lines.push(line);line='';
+            }
+            const width=Math.max(...lines.map(text=>port.getTextWidth(text,18)))+40;
+            const height=lines.length*24+24,x=area.left+area.width()/2,y=area.top+area.height()/2;
+            this._notificationRect=new pdg.Rect(x-width/2,y-height/2,x+width/2,y+height/2);
+            this._notificationLines=lines.map((text,i)=>({text,point:new pdg.Point(x-port.getTextWidth(text,18)/2,y-height/2+30+i*24)}));
+            this._notificationStyles=[new pdg.Attributes().fillColor(this._notificationKind==='error'?'#b91c1c':'#287a35').roundedCorners(10),
+                new pdg.Attributes().font(port.getCurrentFont()).textSize(18).fillColor('white')];
+            this._notificationLayout=layout;
+        }
+        for(const attrs of this._notificationStyles)attrs.fillOpacity(this.notificationAppearance.getFillOpacity());
+        port.drawRect(this._notificationRect,this._notificationStyles[0]);
+        // Point-positioned text keeps the font's natural proportions. A retained
+        // text element fitted to the banner rectangle stretched the glyphs.
+        for(const {text,point} of this._notificationLines)port.drawText(text,point,this._notificationStyles[1]);
     }
 
     drawHelp(port, area) {
@@ -137,31 +187,45 @@ class DrawingSurfaceView extends View {
             ...Object.entries(require('./tools').TOOL_SHORTCUTS).map(([key,tool])=>({key,
                 description:require('./tools').TOOL_NAMES[tool]})),
             { key: 'WHEEL', description: 'Zoom at selection / pointer' },
-            { key: 'Z / SHIFT+Z', description: 'Zoom in / out' },
-            { key: 'CTRL/CMD+0', description: 'Reset view to 100%' },
-            { key: 'SHIFT+DRAG', description: 'Constrain shapes, rotation, movement' },
+            { key: 'Z / shift+Z', description: 'Zoom in / out' },
+            { key: 'cmd/ctrl+0', description: 'Reset view to 100%' },
+            { key: 'shift+Drag', description: 'Constrain shapes, rotation, movement' },
             { key: '', description: '' },
-            { key: 'TAB', description: 'Select next shape' },
-            { key: 'SHIFT+TAB', description: 'Select previous shape' },
-            { key: 'DELETE/BKSP', description: 'Delete / Remove last point' },
-            { key: 'ARROWS', description: 'Move selected shapes (10px)' },
-            { key: 'SHIFT+ARROWS', description: 'Move selected shapes (1px)' },
+            { key: 'shift+Click/Drag', description: 'Add shapes to selection' },
+            { key: 'ctrl+Click/Drag', description: 'Toggle shape selection' },
+            { key: 'opt+Click/Drag', description: 'Select points on selected paths' },
+            { key: 'shift+opt+Click/Drag', description: 'Add points to selection' },
+            { key: 'ctrl+opt+Click/Drag', description: 'Toggle point selection' },
+            { key: 'ctrl+opt+C/X', description: 'Close polygon fragments (3+ anchors)' },
+            { key: 'cmd/ctrl+A', description: 'Select all objects or path points' },
+            { key: 'cmd/ctrl+L', description: 'Fit point runs, or all path points' },
+            { key: 'cmd/ctrl+L', description: 'Trace lines to to create splines' },
+            { key: 'cmd/ctrl+J', description: 'Join matching open lines or splines' },
+            { key: 'Bone Drag', description: 'Start on any bone to create a child' },
+            { key: 'Bone Name', description: 'Enter / double-click to rename' },
+            { key: 'Scissors Click', description: 'Remove the segment clicked' },
+            { key: 'Scissors Drag', description: 'Remove segments crossed by cut line' },
+            { key: 'tab', description: 'Select next shape' },
+            { key: 'shift+tab', description: 'Select previous shape' },
+            { key: 'delete/bksp', description: 'Delete / Remove last point' },
+            { key: 'ARROWS', description: 'Move selected shapes / points (10px)' },
+            { key: 'shift+ARROWS', description: 'Move selected shapes / points (1px)' },
             { key: '', description: '' },
-            { key: 'CMD/CTRL+C', description: 'Copy selected shapes' },
-            { key: 'CMD/CTRL+X', description: 'Cut selected shapes' },
-            { key: 'CMD/CTRL+V', description: 'Paste shapes' },
-            { key: 'CMD/CTRL+G', description: 'Group selected shapes' },
-            { key: 'CMD/CTRL+SHIFT+G', description: 'Ungroup selected groups' },
-            { key: 'CMD/CTRL+Z', description: 'Undo' },
-            { key: 'CMD/CTRL+SHIFT+Z', description: 'Redo' },
-            { key: 'CMD/CTRL+O', description: 'Open drawing' },
-            { key: 'CMD/CTRL+S', description: 'Save drawing' },
-            { key: 'CMD/CTRL+SHIFT+S', description: 'Save as PDG / Skrybble' },
+            { key: 'cmd/ctrl+C', description: 'Copy shapes / point fragments' },
+            { key: 'cmd/ctrl+X', description: 'Cut points (reconnect) / shapes' },
+            { key: 'cmd/ctrl+V', description: 'Paste shapes / separate fragments' },
+            { key: 'cmd/ctrl+G', description: 'Group selected shapes' },
+            { key: 'cmd/ctrl+shift+G', description: 'Ungroup selected groups' },
+            { key: 'cmd/ctrl+Z', description: 'Undo' },
+            { key: 'cmd/ctrl+Shift+Z', description: 'Redo' },
+            { key: 'cmd/ctrl+O', description: 'Open drawing' },
+            { key: 'cmd/ctrl+S', description: 'Save drawing' },
+            { key: 'cmd/ctrl+shift+S', description: 'Save As..' },
             { key: '', description: '' },
-            { key: '+/=', description: 'Move shape forward' },
-            { key: '-', description: 'Move shape backward' },
-            { key: 'CMD/CTRL++', description: 'Move shape to front' },
-            { key: 'CMD/CTRL+-', description: 'Move shape to back' }
+            { key: '+/=', description: 'Pull shape forward' },
+            { key: '-', description: 'Push shape backward' },
+            { key: 'cmd/ctrl++', description: 'Move shape to front' },
+            { key: 'cmd/ctrl+-', description: 'Move shape to back' }
         ];
         
         // Measure complete columns, then choose a font that fits the window.
@@ -181,10 +245,10 @@ class DrawingSurfaceView extends View {
         const keyWidth = Math.max(...items.map(item => measure(item.key, textSize))) + 12;
         const lineHeight = Math.max(textSize * 1.5, Math.min(22, (area.height() - 110) / rows));
         const centerX = area.left + area.width() / 2;
-        port.drawText('Keyboard Shortcuts', new pdg.Point(centerX, area.top + 34),
+        port.drawText('Tools & Shortcuts', new pdg.Point(centerX, area.top + 34),
             new pdg.Attributes().textSize(Math.min(24, textSize * 1.8)).textStyle(pdg.textStyle_Centered)
                 .fillColor(new pdg.Color('white')));
-        port.drawText('Ctrl shortcuts also use Cmd on macOS', new pdg.Point(centerX, area.top + 56),
+        port.drawText('Opt = Option / Alt; Cmd also works for Ctrl key shortcuts', new pdg.Point(centerX, area.top + 56),
             new pdg.Attributes().textSize(textSize).textStyle(pdg.textStyle_Centered)
                 .fillColor(new pdg.Color('#cbd5e1')));
         const keyAttrs = new pdg.Attributes().textSize(textSize).fillColor(new pdg.Color('#cce5ff'));

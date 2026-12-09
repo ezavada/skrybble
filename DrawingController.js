@@ -22,6 +22,8 @@ const pdgDrawingImport = require('./pdg-drawing-import.js');
 const chooseSaveDrawingFile = require('./save-drawing-file-picker.js');
 
 const CanvasNavigation = require('./CanvasNavigation');
+const EditorInput = require('./EditorInput');
+const PointEditor = require('./PointEditor');
 const ToolCursors=require('./ToolCursors');
 const CanvasTextEditor=require('./CanvasTextEditor');
 const FontPickerController=require('./FontPickerController');
@@ -114,6 +116,8 @@ class DrawingController extends Controller {
         
         // Save confirmation message
         this.saveMessage = null;
+        this.pointEditor = new PointEditor(this);
+        this.shortcuts = new EditorInput(this);
     }
     
     setupViews() {
@@ -150,34 +154,38 @@ class DrawingController extends Controller {
         finally {this._routingPicker=null;}
     }
     onMouseDown(event) {
-        // Toolbar input takes precedence over popup and canvas capture.
-        const palette=this.toolPaletteView;
-        if(this.active && palette.pointInViewArea(event.mousePos) && !event.rightButton) {
-            const part=palette.getPartClicked(event.mousePos);
-            if(part>0) {
-                this.activePicker()?.cancel();
-                this.commitTextEdit();
-                const tool=this.toolManager.getCurrentTool();
-                if([Tools.TOOLS.SPLINE,Tools.TOOLS.BEZIER,Tools.TOOLS.POLY,Tools.TOOLS.QUAD].includes(tool) && this.toolManager.isCurrentlyDrawing()) {
-                    const shape=this.toolManager.finishMultiPointShape(false);
-                    if(shape){if(shape.isQuad)shape.isQuad=false;this.saveUndoState('add shape');this.drawing.addShape(shape);}
+        try {
+            // Toolbar input takes precedence over popup and canvas capture.
+            const palette=this.toolPaletteView;
+            if(this.active && palette.pointInViewArea(event.mousePos) && !event.rightButton) {
+                const part=palette.getPartClicked(event.mousePos);
+                if(part>0) {
+                    this.activePicker()?.cancel();
+                    this.commitTextEdit();
+                    const tool=this.toolManager.getCurrentTool();
+                    if([Tools.TOOLS.SPLINE,Tools.TOOLS.BEZIER,Tools.TOOLS.POLY,Tools.TOOLS.QUAD].includes(tool) && this.toolManager.isCurrentlyDrawing()) {
+                        const shape=this.toolManager.finishMultiPointShape(false);
+                        if(shape){if(shape.isQuad)shape.isQuad=false;this.saveUndoState('add shape');this.drawing.addShape(shape);}
+                    }
+                    this.resetCanvasGesture();
+                    const chosen=Tools.getToolList()[part-1];
+                    if(chosen!==Tools.TOOLS.HELP)this.showHelp=false;
+                    this._toolbarPress=true;palette.pressedTool=chosen;palette.updateHover(event.mousePos);
+                    this.doLeftClick(event,palette,palette.getID(),part);
+                    this.updateCursor(event);return true;
                 }
-                this.resetCanvasGesture();
-                const chosen=Object.values(Tools.TOOLS)[part-1];
-                if(chosen!==Tools.TOOLS.HELP)this.showHelp=false;
-                this._toolbarPress=true;palette.pressedTool=chosen;palette.updateHover(event.mousePos);
-                this.doLeftClick(event,palette,palette.getID(),part);
-                this.updateCursor(event);return true;
             }
-        }
-        const result=this.routePickerInput('onMouseDown',event);this.updateCursor(event);return result;
+            const result=this.routePickerInput('onMouseDown',event);this.updateCursor(event);return result;
+        } finally { this.shortcuts?.syncMode(); }
     }
     onMouseUp(event) {
-        if(this._toolbarPress) {
-            this._toolbarPress=false;this.toolPaletteView.pressedTool=null;
-            this.toolPaletteView.updateHover(event.mousePos);this.updateCursor(event);return true;
-        }
-        const result=this.routePickerInput('onMouseUp',event);this.updateCursor(event);return result;
+        try {
+            if(this._toolbarPress) {
+                this._toolbarPress=false;this.toolPaletteView.pressedTool=null;
+                this.toolPaletteView.updateHover(event.mousePos);this.updateCursor(event);return true;
+            }
+            const result=this.routePickerInput('onMouseUp',event);this.updateCursor(event);return result;
+        } finally { this.shortcuts?.syncMode(); }
     }
     onMouseMove(event) {
         this.toolPaletteView.updateHover(event.mousePos);this.updateCursor(event);
@@ -187,22 +195,7 @@ class DrawingController extends Controller {
 
     zoomOut(event={}) {
         return !!(event.shift || event.alt || event.option || event.ctrl || event.control || event.rightButton ||
-            event.buttonNumber===1 || this._shiftKeys?.size || this._zoomModifierKeys?.size);
-    }
-
-    updateZoomModifiers(info,down) {
-        const browser=!!globalThis.skrybbleWeb;
-        const alt=browser?[18]:[pdg.keyCode_LeftAlt,pdg.keyCode_RightAlt,342,346];
-        const ctrl=browser?[17]:[pdg.keyCode_LeftControl,pdg.keyCode_RightControl,341,345];
-        if(!browser && process.platform==='win32'){alt.push(18,164,165);ctrl.push(17,162,163);}
-        if(!alt.includes(info.keyCode) && !ctrl.includes(info.keyCode))return false;
-        this._zoomModifierKeys ||= new Set();
-        if(down)this._zoomModifierKeys.add(info.keyCode);else this._zoomModifierKeys.delete(info.keyCode);
-        // MouseInfo may lag behind KeyInfo. Use the tracked physical keys for
-        // both the cursor and click action, so the minus always means zoom out.
-        if(alt.includes(info.keyCode))this._cursorAlt=down;
-        if(ctrl.includes(info.keyCode))this._cursorCtrl=down;
-        this.updateCursor();return true;
+            event.buttonNumber===1 || this.inputState?.shift || this.inputState?.alt || this.inputState?.control);
     }
 
     updateCursor(event={}) {
@@ -221,7 +214,7 @@ class DrawingController extends Controller {
                 const textHit=this.drawing.findShapeAt(world.x,world.y)?.constructor.name==='Text';
                 if(tool===Tools.TOOLS.TEXT || (this.textEdit && this.textEdit.shape.contains(world.x,world.y)) ||
                     (tool===Tools.TOOLS.SELECT && textHit))cursor='text';
-                else if([Tools.TOOLS.LINE,Tools.TOOLS.FREEHAND,Tools.TOOLS.SPLINE,Tools.TOOLS.BEZIER,
+                else if([Tools.TOOLS.BONE,Tools.TOOLS.SCISSORS,Tools.TOOLS.LINE,Tools.TOOLS.FREEHAND,Tools.TOOLS.SPLINE,Tools.TOOLS.BEZIER,
                     Tools.TOOLS.CIRCLE,Tools.TOOLS.OVAL,Tools.TOOLS.RECT,Tools.TOOLS.QUAD,Tools.TOOLS.POLY,Tools.TOOLS.IMAGE].includes(tool))cursor='crosshair';
             }
         }
@@ -321,7 +314,7 @@ class DrawingController extends Controller {
             // Handle tool selection from tool palette
             // Part numbers correspond to tool indices (1-based)
             if (part > 0) {
-                const toolNames = Object.values(Tools.TOOLS);
+                const toolNames = Tools.getToolList();
                 const selectedTool = toolNames[part - 1];
                 if (selectedTool) {
                     if(selectedTool===Tools.TOOLS.FONT) {this.openFontPicker(part);return true;}
@@ -394,76 +387,41 @@ class DrawingController extends Controller {
         return false;
     }
 
-    doKeyDown(info) {
-        this.lastPhysicalKey=info.keyCode;
-        const zoomChanged=this.updateZoomModifiers(info,true);
-        return this.updateGestureShift(info,true) || zoomChanged;
+    doKeyDown(info) { return this.shortcuts.keyDown(info); }
+    doKeyUp(info) { return this.shortcuts.keyUp(info); }
+
+    onPortDraw(event) {
+        if (event?.port === this.port) this.shortcuts?.poll();
+        return super.onPortDraw(event);
     }
 
-    updateGestureShift(info,down) {
-        // Native KeyInfo has only a raw keyCode; mouse modifiers arrive later.
-        const keys=[pdg.keyCode_LeftShift,pdg.keyCode_RightShift,340,344];
-        if(globalThis.skrybbleWeb || process.platform==='win32')keys.push(16,160,161);
-        if(process.platform==='linux')keys.push(42,54,50,62);
-        if(!keys.includes(info.keyCode) && info.key!=='Shift')return false;
-        this._shiftKeys ||= new Set();
-        const before=this._shiftKeys.size>0;
-        if(down)this._shiftKeys.add(info.keyCode);else this._shiftKeys.delete(info.keyCode);
-        const shift=this._shiftKeys.size>0;
-        this.updateCursor({shift});
-        if(before===shift)return false;
-        if(this._gesturePointer && !this.textEdit && !this.activePicker() && !this.showHelp &&
-            (this.panPosition || this.rotatingShape || this.draggedPoint || this.draggedShapes || this.toolManager.isCurrentlyDrawing())) {
-            this.handleMouseMove({mousePos:new pdg.Point(this._gesturePointer),shift});
-            return true;
+    applyHeldInput(state) {
+        const before=this.inputState || {};
+        this.inputState=state;
+        this.spaceHeld=state.pan;
+        if(before.pan!==state.pan || before.shift!==state.shift || before.alt!==state.alt ||
+            before.control!==state.control || before.meta!==state.meta || state.cancelled)
+            this.updateCursor({shift:state.shift,alt:state.alt,ctrl:state.control});
+        if (state.cancelled) {
+            this.resetCanvasGesture();
+            return;
         }
-        return false;
+        if (before.shift!==state.shift && this._gesturePointer && !this.textEdit &&
+            !this.activePicker() && !this.showHelp &&
+            (this.drawing.boneEditor.gesture || this.panPosition || this.rotatingShape || this.draggedPoint || this.draggedShapes || this.toolManager.isCurrentlyDrawing())) {
+            this.handleMouseMove({mousePos:new pdg.Point(this._gesturePointer),shift:state.shift});
+        }
     }
 
-    doKeyUp(keyUpInfo, view, id, part) {
-        const zoomChanged=this.updateZoomModifiers(keyUpInfo,false);
-        const changed=this.updateGestureShift(keyUpInfo,false);
-        return this.handleKeyUp(keyUpInfo) || changed || zoomChanged;
-    }
-
-    doKeyPress(keyPressInfo, view, id, part) {
-        if(this.fontPickerController)return this.fontPickerController.doKeyPress(keyPressInfo);
-        if (this.textEdit) return this.handleTextKey(keyPressInfo);
-        const unicode = keyPressInfo && keyPressInfo.unicode;
-        console.log('DrawingController.doKeyPress, unicode:', unicode, 'colorPickerController:', !!this.colorPickerController, 'showHelp:', this.showHelp);
-        
-        // If color picker is open, let it handle keys first
-        if (this.colorPickerController) {
-            console.log('DrawingController.doKeyPress - passing to color picker');
-            const handled = this.colorPickerController.doKeyPress(keyPressInfo, view, id, part);
-            console.log('DrawingController.doKeyPress - color picker handled:', handled, 'colorPickerController after:', !!this.colorPickerController);
-            // Color picker handles ESC and ENTER, so return handled value
-            return handled;
-        }
-        
-        // If line width picker is open, let it handle keys first
-        if (this.lineWidthController) {
-            const handled = this.lineWidthController.doKeyPress(keyPressInfo, view, id, part);
-            return handled;
-        }
-        
-        // If smoothness picker is open, let it handle keys first
-        if (this.smoothnessController) {
-            const handled = this.smoothnessController.doKeyPress(keyPressInfo, view, id, part);
-            return handled;
-        }
-        
-        // If help is showing, ESC should close it
-        if (this.showHelp) {
-            if (unicode === 27) { // ESC key
-                console.log('DrawingController.doKeyPress - closing help');
-                this.toggleHelp();
-                return true;
-            }
-        }
-        
-        console.log('DrawingController.doKeyPress - passing to handleKeyPress');
-        return this.handleKeyPress(keyPressInfo);
+    doKeyPress(info, view, id, part) {
+        if(this.shortcuts.suppressText){this.shortcuts.suppressText=false;return true;}
+        if(info.unicode===27 && this.dismissMessage())return true;
+        try {
+            if(this.textEdit)return this.handleTextKey(info);
+            if(info.unicode===13 && this.drawing.boneEditor.selected) {this.beginBoneNameEdit();return true;}
+            const picker=this.activePicker();
+            return picker?picker.doKeyPress(info,view,id,part):false;
+        } finally {this.shortcuts.syncMode();}
     }
 
     // ============================ Input Handler Methods ============================
@@ -483,14 +441,18 @@ class DrawingController extends Controller {
 
     navigationAnchor(point = pdg.gfx.getMouse()) {
         this.navigation.setViewport(this.backgroundView.getViewArea());
-        // Galactica's priority: selection, cursor in the canvas, viewport center.
-        // Use the combined world bounds so groups and multiple selections agree.
+        // Within the selection bounds, keep the point under the cursor fixed.
+        // Otherwise focus the combined selection, then the canvas cursor/center.
         const selected=this.drawing.getShapes().filter(shape=>shape.selected);
         if(selected.length) {
             const bounds=selected.map(require('./shapes').getShapeBounds);
+            const left=Math.min(...bounds.map(b=>b.left)),right=Math.max(...bounds.map(b=>b.right));
+            const top=Math.min(...bounds.map(b=>b.top)),bottom=Math.max(...bounds.map(b=>b.bottom));
+            const world=this.navigation.toWorld(point);
+            if(this.backgroundView.pointInViewArea(point) &&
+                world.x>=left && world.x<=right && world.y>=top && world.y<=bottom)return point;
             return this.navigation.toView(new pdg.Point(
-                (Math.min(...bounds.map(b=>b.left))+Math.max(...bounds.map(b=>b.right)))/2,
-                (Math.min(...bounds.map(b=>b.top))+Math.max(...bounds.map(b=>b.bottom)))/2));
+                (left+right)/2,(top+bottom)/2));
         }
         return this.backgroundView.pointInViewArea(point) ? point
             : this.backgroundView.getViewArea().centerPoint();
@@ -521,10 +483,30 @@ class DrawingController extends Controller {
         this.textEdit = {shape,isNew,before:shape.text,beforeWidth:shape.width,beforeHeight:shape.height,
             editor:new CanvasTextEditor(this,shape)};
         this.selectShape(shape);
+        this.shortcuts?.syncMode();
+    }
+
+    beginBoneNameEdit() {
+        const bones=this.drawing.boneEditor,bone=bones.bones.find(b=>b.name===bones.selected);
+        if(!bone || bone.name==='root')return;
+        this.commitTextEdit();
+        const shape=new (this.drawing.getShapeClasses().Text)(bone.root.x+8,bone.root.y-32,bone.name,'#92400e',16);
+        shape.layout(this.port);shape._editing=true;
+        const editor=new CanvasTextEditor(this,shape);
+        editor.highlightStartCharIndex=0;editor.highlightEndCharIndex=bone.name.length;editor.caretPos=bone.name.length;
+        this.textEdit={shape,isNew:true,boneName:bone.name,editor};this.shortcuts?.syncMode();
     }
 
     commitTextEdit(cancel=false) {
         if (!this.textEdit) return;
+        if(this.textEdit.boneName) {
+            const edit=this.textEdit;
+            if(!cancel) {
+                try {this.drawing.boneEditor.rename(edit.boneName,edit.shape.text,action=>this.saveUndoState(action));}
+                catch(error) {this.showErrorMessage(error.message);return;}
+            }
+            edit.editor.setFocus(false);this.textEdit=null;this.textSelecting=false;this.shortcuts?.syncMode();return;
+        }
         const {shape,isNew,before}=this.textEdit;
         const text=shape.text;
         shape.text=before;
@@ -536,12 +518,13 @@ class DrawingController extends Controller {
         shape.layout(this.port);
         this.textEdit.editor.setFocus(false);delete shape._editing;
         this.textEdit=null;this.textSelecting=false;
+        this.shortcuts?.syncMode();
     }
 
     handleTextKey(event) {
         const code=event.unicode;
         if ((event.ctrl || event.meta || event.command) && [83,115].includes(code)) {
-            this.commitTextEdit(); return this.handleKeyPress(event);
+            this.commitTextEdit(); return this.executeShortcut(event.shift?'saveAs':'save');
         }
         if (code===27) this.escapeToSelect();
         else if (code===13) this.commitTextEdit();
@@ -558,7 +541,8 @@ class DrawingController extends Controller {
         const currentTool = this.toolManager.getCurrentTool();
         if (currentTool===Tools.TOOLS.ZOOM && !this.spaceHeld) {
             this.commitTextEdit();
-            this.navigation.zoomAt(this.zoomOut(event) ? 1/1.25 : 1.25,this.navigationAnchor(event.mousePos));
+            this.navigation.setViewport(this.backgroundView.getViewArea());
+            this.navigation.zoomAt(this.zoomOut(event) ? 1/1.25 : 1.25,event.mousePos);
             return true;
         }
         if (this.spaceHeld || currentTool === Tools.TOOLS.PAN) {
@@ -566,6 +550,9 @@ class DrawingController extends Controller {
             this._panOrigin={...this.panPosition};this._panConstraint={};return true;
         }
         if (!this.navigation.contains(pos)) return true;
+        if(currentTool===Tools.TOOLS.SCISSORS) {
+            this.pointEditor.clear();this.pointEditor.cutter={start:pos,end:pos};return true;
+        }
         if(this.textEdit && this.textEdit.shape.contains(pos.x,pos.y)) {
             this.textEdit.editor.positionAt(pos,!!event.shift);this.textSelecting=true;return true;
         }
@@ -581,6 +568,14 @@ class DrawingController extends Controller {
             return true;
         }
         this.commitTextEdit();
+        if(this.textEdit)return true;
+        const bones=this.drawing.boneEditor;
+        if(currentTool===Tools.TOOLS.BONE || (currentTool===Tools.TOOLS.SELECT && bones.hit(pos,7/this.navigation.camera.getZoom(),true))) {
+            try { bones.begin(pos,7/this.navigation.camera.getZoom(),currentTool===Tools.TOOLS.SELECT,!!event.shift || !!this.inputState?.shift); }
+            catch(error) { this.showErrorMessage(error.message); }
+            return true;
+        }
+        bones.selected=null;
         if (currentTool === Tools.TOOLS.SELECT) {
             this.handleSelectMode(pos.x, pos.y, event);
         } else if (currentTool === Tools.TOOLS.SPLINE || currentTool === Tools.TOOLS.BEZIER || currentTool === Tools.TOOLS.POLY || currentTool === Tools.TOOLS.QUAD) {
@@ -598,6 +593,12 @@ class DrawingController extends Controller {
     }
 
     handleMouseMove(event) {
+        if(this.drawing.boneEditor.gesture) {
+            this._gesturePointer={x:event.mousePos.x,y:event.mousePos.y};
+            this.drawing.boneEditor.move(this.getMousePosition(event),!!event.shift || !!this.inputState?.shift);return true;
+        }
+        if(this.pointEditor.move(this.getMousePosition(event)))return true;
+        event={...event,shift:!!event.shift || !!this.inputState?.shift};
         this._gesturePointer={x:event.mousePos.x,y:event.mousePos.y};
         if(this.textSelecting && this.textEdit) {
             this.textEdit.editor.positionAt(this.getMousePosition(event),true);return true;
@@ -609,7 +610,8 @@ class DrawingController extends Controller {
         }
         const pos = this.getMousePosition(event);
         if(!this.rotatingShape) {
-            pos.x=Math.max(0,Math.min(1024,pos.x));pos.y=Math.max(0,Math.min(1024,pos.y));
+            pos.x=Math.max(0,Math.min(this.navigation.width,pos.x));
+            pos.y=Math.max(0,Math.min(this.navigation.height,pos.y));
         }
 
         if (this.toolManager.isCurrentlyDrawing()) {
@@ -650,6 +652,13 @@ class DrawingController extends Controller {
     }
 
     handleMouseUp(event) {
+        if(this.drawing.boneEditor.gesture) {
+            this.drawing.boneEditor.move(this.getMousePosition(event),!!event.shift || !!this.inputState?.shift);
+            this.drawing.boneEditor.finish(action=>this.saveUndoState(action));
+            if(this.drawing.boneEditor.selected && this.drawing.boneEditor.selected!=='root' && this.toolManager.getCurrentTool()===Tools.TOOLS.BONE)this.beginBoneNameEdit();
+            return true;
+        }
+        if(this.pointEditor.end(this.getMousePosition(event)))return true;
         if(this.textSelecting) {this.textSelecting=false;return true;}
         this._pointDragGeometry=null;
         this._pointDragOrigin=null;this._pointConstraint=null;this._moveConstraint=null;this.shapeDragOrigin=null;
@@ -738,6 +747,8 @@ class DrawingController extends Controller {
 
     handleMouseDoubleClick(event) {
         const pos = this.getMousePosition(event);
+        const boneHit=this.drawing.boneEditor.hit(pos,7/this.navigation.camera.getZoom());
+        if(boneHit){this.drawing.boneEditor.selected=boneHit.bone.name;this.beginBoneNameEdit();return true;}
         const hit=this.drawing.findShapeAt(pos.x,pos.y);
         if (hit && hit.constructor.name==='Text') {this.beginTextEdit(hit);this.textEdit.editor.positionAt(pos);this.textEdit.editor.selectWord();return true;}
         const currentTool = this.toolManager.getCurrentTool();
@@ -761,7 +772,8 @@ class DrawingController extends Controller {
 
     handleMouseRightClick(event) {
         if(this.toolManager.getCurrentTool()===Tools.TOOLS.ZOOM) {
-            this.navigation.zoomAt(1/1.25,this.navigationAnchor(event.mousePos));return true;
+            this.navigation.setViewport(this.backgroundView.getViewArea());
+            this.navigation.zoomAt(1/1.25,event.mousePos);return true;
         }
         const pos = this.getMousePosition(event);
         const currentTool = this.toolManager.getCurrentTool();
@@ -783,9 +795,13 @@ class DrawingController extends Controller {
         return false;
     }
 
-    handleSelectMode(x, y, event) {
+    handleSelectMode(x, y, event={}) {
+        if(event.alt || event.option || this.inputState?.alt) {
+            this.pointEditor.begin({x,y},{shift:event.shift || this.inputState?.shift,ctrl:event.ctrl || this.inputState?.control});return;
+        }
+        this.pointEditor.clear();
         const shiftKey = event && event.shift;
-        const toggleKey = event && (event.ctrl || event.alt || event.command);
+        const toggleKey = event && (event.ctrl || event.command || event.meta);
         const handleScale=1/this.navigation.camera.getZoom();
         
         // Check if clicking on an endpoint or control point
@@ -942,6 +958,7 @@ class DrawingController extends Controller {
     }
 
     selectShape(shape, additive = false, toggle = false) {
+        this.pointEditor?.clear();
         if (!additive && !toggle) {
             // Clear previous selections for normal selection
             this.drawing.clearSelection();
@@ -1203,6 +1220,7 @@ class DrawingController extends Controller {
                 this.updateRectangleCorner(shape, index, x, y);
                 break;
             case 'Polygon':
+            case 'Polyline':
                 shape.points[index].x = x;
                 shape.points[index].y = y;
                 break;
@@ -1287,285 +1305,183 @@ class DrawingController extends Controller {
         }
     }
 
-    handleKeyUp(event) {
-        if (event.keyCode===this.spaceKeyCode || event.unicode===32) { this.spaceHeld=false;this.updateCursor(); return true; }
+    executeShortcut(command, argument) {
+        const commands={
+            selectAll:()=>this.selectAll(), joinPaths:()=>this.joinPaths(),
+            fitCurve:()=>this.pointEditor.fitCurve(),
+            copy:()=>this.copySelectedShapes(argument?.closePolygon), cut:()=>this.cutSelectedShapes(argument?.closePolygon),
+            paste:()=>this.pasteShapes(), undo:()=>this.undo(), redo:()=>this.redo(),
+            save:()=>this.saveFile(), saveAs:()=>this.saveAs(), open:()=>this.openDrawingFile(),
+            group:()=>this.groupSelectedShapes(), ungroup:()=>this.ungroupSelectedShapes(),
+            resetZoom:()=>this.navigation.reset(),
+            zoom:()=>this.navigation.zoomAt(argument,this.navigationAnchor()),
+            nudge:()=>this.nudgeSelection(argument.direction,argument.shift),
+            reorder:()=>this.reorderSelection(argument.direction,argument.front),
+            tool:()=>this.selectToolShortcut(argument),
+            nextShape:()=>{this.selectNextShape(argument);this.toolManager.setTool(Tools.TOOLS.SELECT);this.updateToolSelection(Tools.TOOLS.SELECT);},
+            delete:()=>this.deleteSelectionOrPoint(),
+            escape:()=>this.dismissMessage() || (this.showHelp?this.toggleHelp():this.escapeToSelect())
+        };
+        if (!commands[command]) return false;
+        commands[command]();
+        return true;
+    }
+
+    selectAll() {
+        if(this.pointEditor.active) {
+            this.pointEditor.selection=new Map(this.pointEditor.paths().map(path=>
+                [path.shape,new Set(this.pointEditor.points(path).map(ref=>ref.key))]));
+        } else {
+            this.drawing.getShapes().forEach(shape=>shape.selected=true);
+            this.selectedShape=this.drawing.getShapes().at(-1)||null;
+        }
+        return true;
+    }
+
+    joinPaths() {
+        try {
+            const selected=this.drawing.getShapes().filter(shape=>shape.selected);
+            const result=require('./join-paths')(selected);
+            this.saveUndoState('join paths');
+            const shapes=this.drawing.getShapes(),index=shapes.indexOf(selected[0]),set=new Set(selected);
+            const remaining=shapes.filter(shape=>!set.has(shape));remaining.splice(index,0,result);
+            shapes.splice(0,shapes.length,...remaining);
+            this.pointEditor.clear();result.selected=true;this.selectedShape=result;
+            return true;
+        } catch(error) {this.showErrorMessage(error.message);return false;}
+    }
+
+    nudgeSelection(direction, shift) {
+        if(this.pointEditor.active)return this.pointEditor.nudge(direction[0]*(shift?1:10),direction[1]*(shift?1:10));
+        // Get all selected shapes
+        const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
+
+        if (selectedShapes.length > 0) {
+            const moveAmount = shift ? 1 : 10;
+            let dx = 0, dy = 0;
+
+            [dx,dy]=direction;
+            dx*=moveAmount;dy*=moveAmount;
+
+            // Save undo state only at the start of a nudge sequence
+            if (!this.isNudging) {
+                this.saveUndoState('move');
+                this.isNudging = true;
+            }
+
+            // Clear existing nudge timer
+            if (this.nudgeTimer) {
+                clearTimeout(this.nudgeTimer);
+            }
+
+            // Move all selected shapes
+            for (let shape of selectedShapes) {
+                this.drawing.moveShape(shape, dx, dy);
+            }
+
+            // Set timer to finalize nudge after 500ms of inactivity
+            this.nudgeTimer = setTimeout(() => {
+                this.isNudging = false;
+                this.nudgeTimer = null;
+            }, 500);
+
+            return true;
+        }
         return false;
     }
 
-    handleKeyPress(event) {
-        // Get unicode value (used for both regular keys and arrow keys)
-        const unicode = event && event.unicode;
-        if (unicode===32) { this.spaceHeld=true; this.spaceKeyCode=this.lastPhysicalKey;this.updateCursor(); return true; }
-        if (!(event.ctrl || event.meta || event.command || event.alt) && [90,122].includes(unicode)) {
-            this.navigation.zoomAt(event.shift ? 1/1.25 : 1.25,this.navigationAnchor());
+    reorderSelection(direction, front) {
+        const selected=this.drawing.getShapes().filter(shape=>shape.selected);
+        if (!selected.length) return false;
+        if (!this.isReordering) {this.saveUndoState('reorder');this.isReordering=true;}
+        if (this.reorderTimer) clearTimeout(this.reorderTimer);
+        for (const shape of selected) {
+            if(front) {
+                if(direction>0)this.drawing.moveShapeToFront(shape);
+                else this.drawing.moveShapeToBack(shape);
+            } else if(direction>0)this.drawing.moveShapeForward(shape,1);
+            else this.drawing.moveShapeBackward(shape,1);
+        }
+        this.reorderTimer=setTimeout(()=>{this.isReordering=false;this.reorderTimer=null;},500);
+        return true;
+    }
+
+    selectToolShortcut(tool) {
+        this.pointEditor.clear();
+        if(tool===Tools.TOOLS.FONT) {
+            this.openFontPicker(Tools.getToolList().indexOf(tool)+1);return true;
+        }
+        // Special handling for HELP - just toggle help, don't switch tools
+        if (tool === Tools.TOOLS.HELP) {
+            this.toggleHelp();
             return true;
         }
-        if ((event.ctrl || event.meta || event.command) && unicode===48) {
-            this.navigation.reset(); return true;
+
+        // Special handling for color picker tools
+        if (tool === Tools.TOOLS.FILL_COLOR || tool === Tools.TOOLS.LINE_COLOR) {
+            this.openColorPicker(tool);
+            return true;
         }
-   
-        // Check for keyboard shortcuts with Cmd/Ctrl modifiers
-        const cmdOrCtrl = event && (event.meta || event.ctrl);
-        
-        if (cmdOrCtrl && unicode) {
-            const key = String.fromCharCode(unicode).toUpperCase();
-            
-            switch (key) {
-                case 'C': // Copy
-                    this.copySelectedShapes();
-                    return true;
-                case 'X': // Cut
-                    this.cutSelectedShapes();
-                    return true;
-                case 'V': // Paste
-                    this.pasteShapes();
-                    return true;
-                case 'Z': // Undo or Redo
-                    if (event.shift) {
-                        this.redo();
-                    } else {
-                        this.undo();
-                    }
-                    return true;
-                case 'S': // Save
-                    if (event.shift) this.saveAs(); else this.saveFile();
-                    return true;
-                case 'O': // Open
-                    this.openDrawingFile();
-                    return true;
-                case 'G': // Group or ungroup
-                    if (event.shift) {
-                        this.ungroupSelectedShapes();
-                    } else {
-                        this.groupSelectedShapes();
-                    }
-                    return true;
-            }
+        // Check for line width tool shortcut
+        if (tool === Tools.TOOLS.LINE_WIDTH) {
+            // Find the toolbar part index for line width tool
+            const toolNames = Tools.getToolList();
+            const toolIndex = toolNames.indexOf(Tools.TOOLS.LINE_WIDTH) + 1;
+            this.openLineWidthPicker(toolIndex);
+            return true;
         }
-        
-        // Check for arrow keys (unicode values 28-31)
-        if (unicode >= 28 && unicode <= 31) {
-            // Get all selected shapes
+        // Check for smoothness tool shortcut
+        if (tool === Tools.TOOLS.SMOOTHNESS) {
+            // Find the toolbar part index for smoothness tool
+            const toolNames = Tools.getToolList();
+            const toolIndex = toolNames.indexOf(Tools.TOOLS.SMOOTHNESS) + 1;
+            this.openSmoothnessPicker(toolIndex);
+            return true;
+        }
+        if (tool === Tools.TOOLS.IMAGE) {
+            this.activateImageTool();
+            return true;
+        }
+
+        // If another tool is selected while a picker is open, cancel the picker
+        if (this.lineWidthController) {
+            this.lineWidthController.cancel();
+        }
+        if (this.smoothnessController) {
+            this.smoothnessController.cancel();
+        }
+
+        this.toolManager.setTool(tool);
+        this.updateToolSelection(tool);
+        return true;
+    }
+
+    deleteSelectionOrPoint() {
+        if(this.drawing.boneEditor.deleteSelected(action=>this.saveUndoState(action)))return true;
+        if(this.pointEditor.active)return this.pointEditor.copy(true,false,false);
+        const currentToolForDelete = this.toolManager.getCurrentTool();
+        // For multi-point tools while drawing, remove last point
+        if ((currentToolForDelete === Tools.TOOLS.SPLINE || currentToolForDelete === Tools.TOOLS.BEZIER ||
+             currentToolForDelete === Tools.TOOLS.POLY || currentToolForDelete === Tools.TOOLS.QUAD)
+            && this.toolManager.isCurrentlyDrawing()) {
+            this.toolManager.removeLastPoint();
+        } else {
+            // Delete all selected shapes when not drawing
             const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
-            
             if (selectedShapes.length > 0) {
-                const moveAmount = event.shift ? 1 : 10;
-                let dx = 0, dy = 0;
-                
-                switch (unicode) {
-                    case 28: // Left arrow (pdg.key_LeftArrow)
-                        dx = -moveAmount;
-                        break;
-                    case 29: // Right arrow (pdg.key_RightArrow)
-                        dx = moveAmount;
-                        break;
-                    case 30: // Up arrow (pdg.key_UpArrow)
-                        dy = -moveAmount;
-                        break;
-                    case 31: // Down arrow (pdg.key_DownArrow)
-                        dy = moveAmount;
-                        break;
-                }
-                
-                // Save undo state only at the start of a nudge sequence
-                if (!this.isNudging) {
-                    this.saveUndoState('move');
-                    this.isNudging = true;
-                }
-                
-                // Clear existing nudge timer
-                if (this.nudgeTimer) {
-                    clearTimeout(this.nudgeTimer);
-                }
-                
-                // Move all selected shapes
+                this.saveUndoState('delete');
                 for (let shape of selectedShapes) {
-                    this.drawing.moveShape(shape, dx, dy);
+                    this.drawing.removeShape(shape);
                 }
-                
-                // Set timer to finalize nudge after 500ms of inactivity
-                this.nudgeTimer = setTimeout(() => {
-                    this.isNudging = false;
-                    this.nudgeTimer = null;
-                }, 500);
-                
-                return true;
+                this.selectedShape = null;
             }
-            return false;
-        }
-        
-        // Check for draw order keys (+/- to move forward/backward, Ctrl/Cmd +/- to move to front/back)
-        if (unicode) {
-            const key = String.fromCharCode(unicode);
-            const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
-            
-            // Handle + (plus) or = (as synonym for plus) to move forward
-            if ((key === '+' || key === '=') && selectedShapes.length > 0) {
-                // Save undo state only at the start of a reorder sequence
-                if (!this.isReordering) {
-                    this.saveUndoState('reorder');
-                    this.isReordering = true;
-                }
-                
-                // Clear existing reorder timer
-                if (this.reorderTimer) {
-                    clearTimeout(this.reorderTimer);
-                }
-                
-                if (cmdOrCtrl) {
-                    // Ctrl/Cmd + Plus: move to front
-                    for (let shape of selectedShapes) {
-                        this.drawing.moveShapeToFront(shape);
-                    }
-                } else {
-                    // Plus alone: move forward by 1
-                    for (let shape of selectedShapes) {
-                        this.drawing.moveShapeForward(shape, 1);
-                    }
-                }
-                
-                // Set timer to finalize reorder after 500ms of inactivity
-                this.reorderTimer = setTimeout(() => {
-                    this.isReordering = false;
-                    this.reorderTimer = null;
-                }, 500);
-                
-                return true;
-            }
-            
-            // Handle - (minus) to move backward
-            if (key === '-' && selectedShapes.length > 0) {
-                // Save undo state only at the start of a reorder sequence
-                if (!this.isReordering) {
-                    this.saveUndoState('reorder');
-                    this.isReordering = true;
-                }
-                
-                // Clear existing reorder timer
-                if (this.reorderTimer) {
-                    clearTimeout(this.reorderTimer);
-                }
-                
-                if (cmdOrCtrl) {
-                    // Ctrl/Cmd + Minus: move to back
-                    for (let shape of selectedShapes) {
-                        this.drawing.moveShapeToBack(shape);
-                    }
-                } else {
-                    // Minus alone: move backward by 1
-                    for (let shape of selectedShapes) {
-                        this.drawing.moveShapeBackward(shape, 1);
-                    }
-                }
-                
-                // Set timer to finalize reorder after 500ms of inactivity
-                this.reorderTimer = setTimeout(() => {
-                    this.isReordering = false;
-                    this.reorderTimer = null;
-                }, 500);
-                
-                return true;
-            }
-        }
-        
-        // Handle key press events for color and tool selection
-        let key = '';
-        if (unicode) {
-            key = String.fromCharCode(unicode).toUpperCase();
-        }
-
-        // Match Illustrator's shifted tool shortcuts explicitly.
-        if(event.shift && ('Shift+'+key) in Tools.TOOL_SHORTCUTS)key='Shift+'+key;
-        // Tool selection
-        if (key in Tools.TOOL_SHORTCUTS) {
-            console.log("handleKeyPress", key, Tools.TOOL_SHORTCUTS[key]);
-            const tool = Tools.TOOL_SHORTCUTS[key];
-            
-            if(tool===Tools.TOOLS.FONT) {
-                this.openFontPicker(Object.values(Tools.TOOLS).indexOf(tool)+1);return true;
-            }
-            // Special handling for HELP - just toggle help, don't switch tools
-            if (tool === Tools.TOOLS.HELP) {
-                this.toggleHelp();
-                return true;
-            }
-            
-            // Special handling for color picker tools
-            if (tool === Tools.TOOLS.FILL_COLOR || tool === Tools.TOOLS.LINE_COLOR) {
-                this.openColorPicker(tool);
-                return true;
-            }
-            // Check for line width tool shortcut
-            if (tool === Tools.TOOLS.LINE_WIDTH) {
-                // Find the toolbar part index for line width tool
-                const toolNames = Object.values(Tools.TOOLS);
-                const toolIndex = toolNames.indexOf(Tools.TOOLS.LINE_WIDTH) + 1;
-                this.openLineWidthPicker(toolIndex);
-                return true;
-            }
-            // Check for smoothness tool shortcut
-            if (tool === Tools.TOOLS.SMOOTHNESS) {
-                // Find the toolbar part index for smoothness tool
-                const toolNames = Object.values(Tools.TOOLS);
-                const toolIndex = toolNames.indexOf(Tools.TOOLS.SMOOTHNESS) + 1;
-                this.openSmoothnessPicker(toolIndex);
-                return true;
-            }
-            if (tool === Tools.TOOLS.IMAGE) {
-                this.activateImageTool();
-                return true;
-            }
-            
-            // If another tool is selected while a picker is open, cancel the picker
-            if (this.lineWidthController) {
-                this.lineWidthController.cancel();
-            }
-            if (this.smoothnessController) {
-                this.smoothnessController.cancel();
-            }
-            
-            this.toolManager.setTool(tool);
-            this.updateToolSelection(tool);
-            return true;
-        }
-
-        switch (key) {
-            case '\t': // Tab key
-                // Check if shift is pressed for reverse direction
-                const shiftPressed = event && event.shift;
-                this.selectNextShape(shiftPressed);
-                // Switch to SELECT mode when using TAB to navigate shapes
-                this.toolManager.setTool(Tools.TOOLS.SELECT);
-                this.updateToolSelection(Tools.TOOLS.SELECT);
-                return true;
-            case '\u007f': // Delete key
-            case '\b': // Backspace key
-                const currentToolForDelete = this.toolManager.getCurrentTool();
-                // For multi-point tools while drawing, remove last point
-                if ((currentToolForDelete === Tools.TOOLS.SPLINE || currentToolForDelete === Tools.TOOLS.BEZIER || 
-                     currentToolForDelete === Tools.TOOLS.POLY || currentToolForDelete === Tools.TOOLS.QUAD) 
-                    && this.toolManager.isCurrentlyDrawing()) {
-                    this.toolManager.removeLastPoint();
-                } else {
-                    // Delete all selected shapes when not drawing
-                    const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
-                    if (selectedShapes.length > 0) {
-                        this.saveUndoState('delete');
-                        for (let shape of selectedShapes) {
-                            this.drawing.removeShape(shape);
-                        }
-                        this.selectedShape = null;
-                    }
-                }
-                return true;
-            case '\u001b': // Escape key
-                this.escapeToSelect();
-                return true;
         }
         return true;
     }
 
     escapeToSelect() {
+        this.drawing.boneEditor.gesture=null;this.drawing.boneEditor.selected=null;
+        this.pointEditor.clear();
         const editing = this.textEdit;
         if (editing) this.commitTextEdit(true);
         const tool = this.toolManager.getCurrentTool();
@@ -1585,6 +1501,8 @@ class DrawingController extends Controller {
     }
 
     resetCanvasGesture() {
+        if(this.drawing)this.drawing.boneEditor.gesture=null;
+        if(this.pointEditor){this.pointEditor.gesture=null;this.pointEditor.cutter=null;}
         if(this.rotatingShape)delete this.rotatingShape._rotationGuideLength;
         this.draggedPoint = this.draggedShapes = this.rotatingShape = this.panPosition = null;
         this._pointDragGeometry=null;
@@ -1671,19 +1589,19 @@ class DrawingController extends Controller {
     }
 
     activateImageTool(filename = null) {
-        const selectedFilename = filename || chooseImageFile();
+        const selectedFilename = filename || this.chooseFileWithVisibleCursor(chooseImageFile);
         if (selectedFilename && typeof selectedFilename.then === 'function') {
             selectedFilename.then(selected => {
                 if (selected) this.activateImageTool(selected);
             }).catch(error => {
                 console.error('Failed to choose image:', error);
-                this.showSaveMessage(`Failed to choose image: ${error.message}`);
+                this.showErrorMessage(`Failed to choose image: ${error.message}`);
             });
             return true;
         }
         if (!selectedFilename) return false;
 
-        if (path.extname(selectedFilename).toLowerCase() === '.skrbl' || pdgDrawingImport.isPdgDrawing(selectedFilename)) {
+        if (/\.(skrbl|svg)$/i.test(selectedFilename) || pdgDrawingImport.isPdgDrawing(selectedFilename)) {
             try {
                 const documentData = pdgDrawingImport.readDocument(selectedFilename);
                 const importedShapes = this.drawing.deserializeDocument(documentData);
@@ -1698,11 +1616,11 @@ class DrawingController extends Controller {
                     this.drawing.deserializeShape(groupSnapshot.type, groupSnapshot));
                 this.toolManager.setTool(Tools.TOOLS.IMAGE);
                 this.updateToolSelection(Tools.TOOLS.IMAGE);
-                this.showSaveMessage(`Drawing ready: ${path.basename(selectedFilename)}`);
+                this.reportDrawingImport(`Drawing ready: ${path.basename(selectedFilename)}`, documentData.importWarnings);
                 return true;
             } catch (error) {
                 console.error('Failed to import drawing:', error);
-                this.showSaveMessage(`Failed to import drawing: ${error.message}`);
+                this.showErrorMessage(`Failed to import drawing: ${error.message}`);
                 return false;
             }
         }
@@ -1725,7 +1643,7 @@ class DrawingController extends Controller {
             return true;
         } catch (error) {
             console.error('Failed to load image:', error);
-            this.showSaveMessage(`Failed to load image: ${error.message}`);
+            this.showErrorMessage(`Failed to load image: ${error.message}`);
             return false;
         }
     }
@@ -1786,7 +1704,12 @@ class DrawingController extends Controller {
     onColorPickerAccept(finalColor) {
         // Only save undo state if a shape was modified
         if (this.colorPickerInitialState && this.colorPickerInitialState.shape) {
-            this.saveUndoState('change color');
+            const {shape,colorType,initialColor}=this.colorPickerInitialState;
+            const key=colorType==='fill'?'fillColor':'strokeColor',preview=shape[key];
+            shape[key]=initialColor;
+            try {this.saveUndoState('change color');}
+            finally {shape[key]=preview;}
+            if(colorType==='fill')delete shape.fillGradient;
         }
         
         // Add to recent colors
@@ -2020,7 +1943,8 @@ class DrawingController extends Controller {
         return children.length > 0;
     }
 
-    copySelectedShapes() {
+    copySelectedShapes(closePolygon=false) {
+        if(this.pointEditor.active)return this.pointEditor.copy(false,closePolygon);
         const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
         if (selectedShapes.length === 0) return;
         
@@ -2030,7 +1954,8 @@ class DrawingController extends Controller {
         this.pasteCount = 0;
     }
 
-    cutSelectedShapes() {
+    cutSelectedShapes(closePolygon=false) {
+        if(this.pointEditor.active)return this.pointEditor.copy(true,closePolygon);
         const selectedShapes = this.drawing.getShapes().filter(shape => shape.selected);
         if (selectedShapes.length === 0) return;
         
@@ -2048,6 +1973,7 @@ class DrawingController extends Controller {
     }
 
     pasteShapes() {
+        this.pointEditor.clear();
         if (!this.clipboard || this.clipboard.length === 0) return;
         
         // Save state for undo
@@ -2072,7 +1998,10 @@ class DrawingController extends Controller {
     }
 
     deserializeShapeWithOffset(shapeData, offset) {
-        const shape = this.drawing.deserializeShape(shapeData.type, shapeData);
+        // Deserialized paths can retain their input point arrays. Give every
+        // paste its own geometry before applying offsets or subsequent edits.
+        const data = JSON.parse(JSON.stringify(shapeData));
+        const shape = this.drawing.deserializeShape(data.type, data);
         if (shape) this.drawing.moveShape(shape, offset, offset);
         return shape;
     }
@@ -2092,6 +2021,7 @@ class DrawingController extends Controller {
         
         const state = {
             action: action,
+            rig: this.drawing.boneEditor.snapshot(),
             shapes: this.drawing.getShapes().map(shape => {
                 const serialized = this.drawing.serializeShape(shape);
                 return {
@@ -2129,6 +2059,7 @@ class DrawingController extends Controller {
     }
 
     undo() {
+        this.pointEditor.clear();
         if (this.undoStack.length === 0) return;
         
         // Finalize any ongoing nudge sequence
@@ -2140,6 +2071,7 @@ class DrawingController extends Controller {
         // Save current state to redo stack
         const currentState = {
             action: 'undo',
+            rig: this.drawing.boneEditor.snapshot(),
             shapes: this.drawing.getShapes().map(shape => {
                 const serialized = this.drawing.serializeShape(shape);
                 return {
@@ -2164,10 +2096,12 @@ class DrawingController extends Controller {
             }
         }
         
+        this.drawing.boneEditor.restore(previousState.rig);
         this.selectedShape = null;
     }
 
     redo() {
+        this.pointEditor.clear();
         if (this.redoStack.length === 0) return;
         
         // Finalize any ongoing nudge sequence
@@ -2179,6 +2113,7 @@ class DrawingController extends Controller {
         // Save current state to undo stack
         const currentState = {
             action: 'redo',
+            rig: this.drawing.boneEditor.snapshot(),
             shapes: this.drawing.getShapes().map(shape => {
                 const serialized = this.drawing.serializeShape(shape);
                 return {
@@ -2203,6 +2138,7 @@ class DrawingController extends Controller {
             }
         }
         
+        this.drawing.boneEditor.restore(redoState.rig);
         this.selectedShape = null;
     }
 
@@ -2212,46 +2148,71 @@ class DrawingController extends Controller {
         this.currentFilename = filename;
     }
 
+    chooseFileWithVisibleCursor(choose) {
+        this.cursors.suspend();
+        const restore=()=>{
+            this.cursors.resume();
+            this.updateCursor({mousePos:pdg.gfx.getMouse()});
+        };
+        let result;
+        try {result=choose();}
+        catch(error){restore();throw error;}
+        if(result && typeof result.then==='function')return Promise.resolve(result).finally(restore);
+        restore();
+        return result;
+    }
+
     openDrawingFile(filename = null) {
-        const selectedFilename = filename || chooseDrawingFile();
+        const selectedFilename = filename || this.chooseFileWithVisibleCursor(chooseDrawingFile);
         if (selectedFilename && typeof selectedFilename.then === 'function') {
             selectedFilename.then(selected => {
                 if (selected) this.openDrawingFile(selected);
             }).catch(error => {
                 console.error('Failed to choose drawing:', error);
-                this.showSaveMessage(`Open failed: ${error.message}`);
+                this.showErrorMessage(`Open failed: ${error.message}`);
             });
             return true;
         }
         if (!selectedFilename) return false;
 
-        if (path.extname(selectedFilename).toLowerCase() !== '.skrbl' && !pdgDrawingImport.isPdgDrawing(selectedFilename)) {
-            this.showSaveMessage('Open failed: choose a .skrbl, .pdgdrawing or .drawing.json file');
+        if (!/\.(skrbl|svg)$/i.test(selectedFilename) && !pdgDrawingImport.isPdgDrawing(selectedFilename)) {
+            this.showErrorMessage('Open failed: choose a .skrbl, .svg, .pdgdrawing or .drawing.json file');
             return false;
         }
 
         if (!this.loadFile(selectedFilename)) {
-            this.showSaveMessage('Open failed: invalid or unsupported drawing');
+            this.showErrorMessage(`Open failed: ${this.lastLoadError || 'invalid or unsupported drawing'}`);
             return false;
         }
 
         this.undoStack = [];
         this.redoStack = [];
-        this.clipboard = null;
+        // Copied shapes belong to the editing session, so they survive opening
+        // another drawing. Restart the paste offset in the new document.
         this.pasteCount = 0;
         this.selectedShape = null;
         this.toolManager.finishCurrentDrawing();
         this.toolManager.setTool(Tools.TOOLS.SELECT);
         this.updateToolSelection(Tools.TOOLS.SELECT);
-        this.showSaveMessage(`Opened ${path.basename(selectedFilename)}`);
+        this.reportDrawingImport(`Opened ${path.basename(selectedFilename)}`, this.importWarnings);
         return true;
     }
 
+    reportDrawingImport(message, warnings = []) {
+        if (warnings && warnings.length) {
+            console.warn('Drawing import: '+warnings.join('; '));
+            this.showErrorMessage(message+' — Import limitations: '+warnings.join('; '));
+        } else this.showSaveMessage(message);
+    }
+
     loadFile(filename) {
+        this.pointEditor.clear();
         this.commitTextEdit(true);
         try {
             const data = pdgDrawingImport.readDocument(filename);
             const loadedShapes = this.drawing.deserializeDocument(data);
+            const loadedBones=new (require('./BoneEditor'))(this.drawing);
+            loadedBones.restore(data.rig);
             const canvas = data.canvas || [1024,1024];
             if (!Array.isArray(canvas) || canvas.length !== 2 ||
                 !canvas.every(n => Number.isFinite(n) && n > 0 && n <= 100000))
@@ -2261,6 +2222,7 @@ class DrawingController extends Controller {
             // been validated and materialized successfully.
             this.drawing.clearShapes();
             loadedShapes.forEach(shape => this.drawing.addShape(shape));
+            this.drawing.boneEditor=loadedBones;
             
             // Load recent colors if available
             if (data.recentColors) {
@@ -2268,27 +2230,31 @@ class DrawingController extends Controller {
             }
             
             // Save imports as editor documents, preserving the source stream.
-            this.currentFilename = pdgDrawingImport.isPdgDrawing(filename)
-                ? filename.replace(/\.(pdgdrawing|drawing\.json)$/i, '.skrbl') : filename;
+            this.currentFilename = pdgDrawingImport.isPdgDrawing(filename) || /\.svg$/i.test(filename)
+                ? filename.replace(/\.(pdgdrawing|drawing\.json|svg)$/i, '.skrbl') : filename;
+            this.importWarnings = data.importWarnings || [];
+            this.lastLoadError = null;
             this.navigation.setCanvas(canvas[0],canvas[1]);
             console.log('Loaded file:', filename);
             return true;
         } catch (error) {
             console.error('Failed to load file:', error);
+            this.lastLoadError = error.message;
             return false;
         }
     }
 
     saveAs(filename = null) {
-        const suggested=path.basename(this.currentFilename || 'drawing.skrbl').replace(/\.skrbl$/i,'.pdgdrawing');
-        const selected=filename || chooseSaveDrawingFile(suggested);
+        const suggested=this.drawing.boneEditor.asset ? path.basename(this.currentFilename || 'drawing.skrbl').replace(/\.pdgdrawing$/i,'.skrbl')
+            : path.basename(this.currentFilename || 'drawing.skrbl').replace(/\.skrbl$/i,'.pdgdrawing');
+        const selected=filename || this.chooseFileWithVisibleCursor(()=>chooseSaveDrawingFile(suggested));
         if (selected && typeof selected.then === 'function') {
-            selected.then(name => { if (name) this.saveAs(name); }).catch(error => this.showSaveMessage(`Save failed: ${error.message}`));
+            selected.then(name => { if (name) this.saveAs(name); }).catch(error => this.showErrorMessage(`Save failed: ${error.message}`));
             return true;
         }
         if (!selected) return false;
         if (!/\.(skrbl|pdgdrawing)$/i.test(selected)) {
-            this.showSaveMessage('Save failed: choose a .skrbl or .pdgdrawing filename');return false;
+            this.showErrorMessage('Save failed: choose a .skrbl or .pdgdrawing filename');return false;
         }
         const previous=this.currentFilename;
         this.currentFilename=selected;
@@ -2299,6 +2265,7 @@ class DrawingController extends Controller {
 
     saveFile() {
         this.commitTextEdit();
+        if(this.textEdit)return false;
         // Generate filename if not set
         if (!this.currentFilename) {
             const now = new Date();
@@ -2325,7 +2292,8 @@ class DrawingController extends Controller {
                 };
             });
             const data = {
-                fileFormat: 'skrbl-v0.0.4',
+                fileFormat: this.drawing.boneEditor.asset ? 'skrbl-v0.0.5' : 'skrbl-v0.0.4',
+                rig: this.drawing.boneEditor.snapshot(),
                 canvas: [this.navigation.width,this.navigation.height],
                 imageData: imageRegistry.entries,
                 shapes,
@@ -2347,17 +2315,28 @@ class DrawingController extends Controller {
             return true;
         } catch (error) {
             console.error('Failed to save file:', error);
-            this.showSaveMessage(`Failed to save: ${error.message}`);
+            this.showErrorMessage(`Failed to save: ${error.message}`);
             return false;
         }
     }
     
-    showSaveMessage(message) {
+    showSaveMessage(message, kind = 'success') {
         this.saveMessage = message;
-        this.backgroundView.showNotification(message);
+        this.backgroundView.showNotification(message, kind);
+    }
+
+    showErrorMessage(message) {
+        this.showSaveMessage(message, 'error');
+    }
+
+    dismissMessage() {
+        if(!this.saveMessage)return false;
+        this.backgroundView.dismissNotification();
+        return true;
     }
 
     destroy() {
+        this.shortcuts?.destroy();
         this.cursors?.destroy();
         if(this.fontPickerController)this.fontPickerController.cancel();
         this.commitTextEdit(true);

@@ -1,3 +1,4 @@
+const {toColor}=require('./colors');
 // Base Shape class and all shape implementations
 
 const fs = require('fs');
@@ -22,6 +23,7 @@ class Shape {
         if (port.drawRetained) port.drawRetained(artwork);
         else port.drawDrawing(artwork,new pdg.Point(0,0),new pdg.Attributes());
         if (!this._editing && (this.selected || (this.underConstruction && !this.freehand))) {
+            if(port.drawShapeControls){port.drawShapeControls(this);return;}
             const controls=port.controls || port;
             if (this.drawEndpoints) this.drawEndpoints(controls);
             if (this.drawControlPoints) this.drawControlPoints(controls);
@@ -67,6 +69,12 @@ class Shape {
     _paintUnselected(port) {
         const selected = this.selected, rotation = this.rotation, construction=this.underConstruction;
         this.selected = false; this.rotation = 0; this.underConstruction=false;
+        if(this.fillGradient || this.blendMode) {
+            const target=port;port=Object.create(target);
+            for(const method of ['drawLine','drawRect','drawRoundedRect','drawCircle','drawEllipse','drawPolygon','drawSpline','drawQuad','drawArc','drawImage','drawText']) {
+                if(target[method])port[method]=(...args)=>{require('./fill-style').apply(args.at(-1),this);return target[method](...args);};
+            }
+        }
         try { this.drawArtwork(port); }
         finally { this.selected = selected; this.rotation = rotation; this.underConstruction=construction; }
     }
@@ -212,7 +220,7 @@ class Line extends Shape {
         }
         
         port.drawLine(new pdg.Point(p1.x, p1.y), new pdg.Point(p2.x, p2.y), 
-            new pdg.Attributes().lineColor(new pdg.Color(this.strokeColor)).lineThickness(this.strokeWidth));
+            new pdg.Attributes().lineColor(toColor(this.strokeColor)).lineThickness(this.strokeWidth));
 
         if (this.selected) {
             this.drawEndpoints(port);
@@ -366,11 +374,11 @@ class Circle extends Shape {
         const center = new pdg.Point(this.x, this.y);
         const attrs = new pdg.Attributes();
         
-        attrs.lineColor(new pdg.Color(this.strokeColor))
+        attrs.lineColor(toColor(this.strokeColor))
              .lineThickness(this.strokeWidth)
              .lineStyle(pdg.lineStyle_Solid);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         port.drawCircle(center, this.radius, attrs);
 
@@ -446,11 +454,11 @@ class Rectangle extends Shape {
     drawArtwork(port) {
         const attrs = new pdg.Attributes();
         
-        attrs.lineColor(new pdg.Color(this.strokeColor))
+        attrs.lineColor(toColor(this.strokeColor))
              .lineThickness(this.strokeWidth)
              .lineStyle(pdg.lineStyle_Solid);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         
         // If rotation is applied, draw as a rotated polygon
@@ -597,6 +605,15 @@ class Rectangle extends Shape {
 }
 
 // Cardinal Spline Shape
+function editablePathContains(shape,x,y) {
+    const G=require('./path-editing'),point={x,y};
+    return G.pathGeometry(shape).segments.some(s=>{const points=G.flatten(s,.25);return points.some((p,i)=>i&&G.distance(point,points[i-1],p)<=Math.max(5,shape.strokeWidth/2));});
+}
+function editablePathIntersects(shape,left,top,right,bottom) {
+    const G=require('./path-editing'),corners=[{x:left,y:top},{x:right,y:top},{x:right,y:bottom},{x:left,y:bottom}];
+    const inside=p=>p.x>=left&&p.x<=right&&p.y>=top&&p.y<=bottom;
+    return G.pathGeometry(shape).segments.some(s=>{const points=G.flatten(s,.25);return points.some((p,i)=>inside(p)||i&&corners.some((a,j)=>G.crosses(points[i-1],p,a,corners[(j+1)%4])));});
+}
 class Spline extends Shape {
     constructor(points, fillColor = '#ffffff', strokeColor = '#000000', strokeWidth = 1) {
         super(points[0].x, points[0].y, fillColor, strokeColor, strokeWidth);
@@ -607,6 +624,13 @@ class Spline extends Shape {
     drawArtwork(port) {
         // Need at least 2 points to draw a spline
         if (this.points.length < 2) return;
+        if(this.joinCorrections) {
+            const spline=new pdg.Spline(pdg.spline_CubicBezier);
+            for(const s of require('./path-editing').pathGeometry(this).segments)
+                spline.addSegment(...['p0','p1','p2','p3'].map(k=>new pdg.Point(s[k])));
+            port.drawSpline(spline,new pdg.Attributes().lineColor(toColor(this.strokeColor)).lineThickness(this.strokeWidth).lineStyle(pdg.lineStyle_Solid));
+            return;
+        }
         
         // Create a PDG Spline object
         const spline = new pdg.Spline(pdg.spline_Cardinal);
@@ -623,11 +647,11 @@ class Spline extends Shape {
         
         // Draw the spline
         const attrs = new pdg.Attributes();
-        attrs.lineColor(new pdg.Color(this.strokeColor))
+        attrs.lineColor(toColor(this.strokeColor))
              .lineThickness(this.strokeWidth)
              .lineStyle(pdg.lineStyle_Solid);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         port.drawSpline(spline, attrs);
 
@@ -736,6 +760,7 @@ class Spline extends Shape {
     }
 
     contains(x, y) {
+        if(this.joinCorrections)return editablePathContains(this,x,y);
         // If rotated, inverse-rotate the test point
         let testX = x, testY = y;
         if (this.rotation !== 0) {
@@ -808,6 +833,7 @@ class Spline extends Shape {
     }
 
     intersectsRect(left, top, right, bottom) {
+        if(this.joinCorrections)return editablePathIntersects(this,left,top,right,bottom);
         const rotation = this.rotation || 0;
         const center = this.getCenterPoint();
         
@@ -859,6 +885,14 @@ class BezierSpline extends Shape {
         this.controlPoints = this.generateControlPoints();
         this.manuallyEditedControls = new Set(); // Track which control points were manually edited
         this.underConstruction = false; // Track if shape is still being built
+    }
+
+    closedOutline() {
+        const first=this.points[0],last=this.points.at(-1);
+        if(this.points.length<3 || first.x!==last.x || first.y!==last.y)return null;
+        const {flatten}=require('./path-editing');
+        return this.points.slice(0,-1).flatMap((p0,i)=>flatten({p0,p1:this.controlPoints[2*i] || p0,
+            p2:this.controlPoints[2*i+1] || this.points[i+1],p3:this.points[i+1]},.25).slice(0,-1));
     }
 
     generateControlPoints(preserveManualEdits = false) {
@@ -946,6 +980,14 @@ class BezierSpline extends Shape {
         
         // Add segments to the spline, applying rotation if set
         // Each segment uses 2 control points: controls[i*2] and controls[i*2+1]
+        const outline=this.closedOutline();
+        if(outline) {
+            const vertices=outline.map(p=>this.rotation?this.rotatePoint(p.x,p.y,center.x,center.y,this.rotation):p);
+            // Splines draw strokes only. Keep a separate retained fill element
+            // even when transparent so style edits retain the element layout.
+            port.drawPolygon(new pdg.Polygon(vertices.map(p=>new pdg.Point(p))),new pdg.Attributes()
+                .fillColor(toColor(this.fillColor || 'white')).fillOpacity(this.fillColor?1:0).lineStyle(pdg.lineStyle_None));
+        }
         for (let i = 0; i < this.points.length - 1; i++) {
             let p1 = this.points[i];
             let p4 = this.points[i + 1];
@@ -969,11 +1011,11 @@ class BezierSpline extends Shape {
         
         // Draw the spline
         const attrs = new pdg.Attributes();
-        attrs.lineColor(new pdg.Color(this.strokeColor))
-             .lineThickness(this.strokeWidth)
-             .lineStyle(pdg.lineStyle_Solid);
+        if(this.strokeColor && this.strokeWidth>0)attrs.lineColor(toColor(this.strokeColor))
+             .lineThickness(this.strokeWidth).lineStyle(pdg.lineStyle_Solid);
+        else attrs.lineStyle(pdg.lineStyle_None);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         port.drawSpline(spline, attrs);
 
@@ -1071,6 +1113,8 @@ class BezierSpline extends Shape {
         
         // Sample points along the Bezier spline and check distance to each segment
         if (this.points.length < 2) return false;
+        const outline=this.fillColor && this.closedOutline();
+        if(outline && new pdg.Polygon(outline.map(p=>new pdg.Point(p))).contains(new pdg.Point(testX,testY)))return true;
         
         // Create a temporary PDG spline to sample points
         const spline = new pdg.Spline(pdg.spline_CubicBezier);
@@ -1209,11 +1253,11 @@ class Oval extends Shape {
         const center = new pdg.Point(this.x, this.y);
         const attrs = new pdg.Attributes();
         
-        attrs.lineColor(new pdg.Color(this.strokeColor))
+        attrs.lineColor(toColor(this.strokeColor))
              .lineThickness(this.strokeWidth)
              .lineStyle(pdg.lineStyle_Solid);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         port.drawEllipse(center, this.radiusX, this.radiusY, attrs);
 
@@ -1352,11 +1396,11 @@ class Polygon extends Shape {
         // Draw the polygon
         const attrs = new pdg.Attributes();
         if (this.strokeColor && this.strokeWidth > 0) {
-            attrs.lineColor(new pdg.Color(this.strokeColor))
+            attrs.lineColor(toColor(this.strokeColor))
                 .lineThickness(this.strokeWidth).lineStyle(pdg.lineStyle_Solid);
         } else attrs.lineStyle(pdg.lineStyle_None);
         if (this.fillColor) {
-            attrs.fillColor(new pdg.Color(this.fillColor));
+            attrs.fillColor(toColor(this.fillColor));
         }
         port.drawPolygon(polygon, attrs);
 
@@ -1562,6 +1606,19 @@ class Polygon extends Shape {
     }
 }
 
+// A straight open path; unlike Polygon, neither rendering nor hit testing
+// invents a closing edge. It shares Polygon's editable anchor controls.
+class Polyline extends Polygon {
+    constructor(points,strokeColor='#000000',strokeWidth=1){super(points,null,strokeColor,strokeWidth);}
+    drawArtwork(port) {
+        const center=this.getCenterPoint(),world=p=>this.rotation?this.rotatePoint(p.x,p.y,center.x,center.y,this.rotation):p;
+        const attrs=new pdg.Attributes().lineColor(toColor(this.strokeColor)).lineThickness(this.strokeWidth).lineStyle(pdg.lineStyle_Solid);
+        for(let i=1;i<this.points.length;i++)port.drawLine(new pdg.Point(world(this.points[i-1])),new pdg.Point(world(this.points[i])),attrs);
+    }
+    contains(x,y){return editablePathContains(this,x,y);}
+    intersectsRect(left,top,right,bottom){return editablePathIntersects(this,left,top,right,bottom);}
+}
+
 class Image extends Shape {
     constructor(x, y, width, height, imageData, imageExtension = '.png', sourceName = '') {
         super(x, y, null, null, 0);
@@ -1749,7 +1806,7 @@ class Text extends Shape {
     drawArtwork(port) {
         this.layout();
         port.drawText(this.text,this.textRect(),new pdg.Attributes().font(this.getFont())
-            .textStyle(this.textStyle).textSize(this.fontSize).fillColor(new pdg.Color(this.fillColor)));
+            .textStyle(this.textStyle).textSize(this.fontSize).fillColor(toColor(this.fillColor)));
     }
     getArtwork(strokeScale = 1) {
         this.layout();
@@ -1759,6 +1816,7 @@ class Text extends Shape {
         const points=[rect.leftTop(),rect.rightTop(),rect.rightBottom(),rect.leftBottom()];
         const key=[rect.left,rect.top,rect.right,rect.bottom].join(',');
         if(key!==this._inkKey) {
+            if(this.fillGradient)this._paintUnselected(require('./rendering').drawingPort(this._geometry,this._elements,strokeScale));
             points.forEach((point,index)=>this._elements[0].changeControlPoint(index,point));
             const bounds=this._geometry.getBounds();
             [bounds.leftTop(),bounds.rightTop(),bounds.rightBottom(),bounds.leftBottom()]
@@ -1982,6 +2040,7 @@ module.exports = {
     BezierSpline,
     Oval,
     Polygon,
+    Polyline,
     Image,
     Group
 };

@@ -1,8 +1,9 @@
 'use strict';
-// Polygon drawing exchange v1 and PDG Drawing snapshots v4/v5 emitted by the
-// local pose converter. Binary decoding is independent of native bindings so
-// the same files work in desktop PDG and the browser's uploaded-file filesystem.
+// Polygon exchange v1 and PDG Drawing snapshots. Flat v4/v5 polygons use the
+// portable reader; nested v4/v5/v6 artwork uses the recursive editable reader.
+// Both desktop and browser use these paths before retained native fallback.
 const fs = require('fs');
+const Colors = require('./colors');
 const LAYERS = ['light', 'midtone', 'shadow', 'ink'];
 const LIMIT = 1000000;
 
@@ -77,8 +78,7 @@ class Reader {
     color() {
         const alpha = this.flag() ? this.byte() : 255;
         const rgb = [this.byte(),this.byte(),this.byte()];
-        if (alpha !== 0 && alpha !== 255) throw new Error('Translucent PDG polygon colors are not supported');
-        return alpha ? '#' + rgb.map(n => n.toString(16).padStart(2,'0')).join('') : null;
+        return Colors.toHex({r:rgb[0]/255,g:rgb[1]/255,b:rgb[2]/255,a:alpha/255});
     }
 }
 
@@ -155,6 +155,7 @@ function fromPolygonBinary(bytes) {
 }
 
 function readDocument(filename) {
+    if (/\.svg$/i.test(filename)) return require('./svg-import').fromSVG(fs.readFileSync(filename, 'utf8'));
     if (/\.pdgdrawing$/i.test(filename)) return fromBinary(fs.readFileSync(filename));
     const record = JSON.parse(fs.readFileSync(filename, 'utf8'));
     return isPdgDrawing(filename) || record.format === 'pdg-polygon-drawing' ? fromJSON(record) : record;
@@ -188,13 +189,18 @@ class Writer {
         this.flag(isInt(x));this.flag(isInt(y));
         for (const n of point) isInt(n) ? this.uint(n) : this.float(n);
     }
-    color(rgb) { this.flag(false);for (const byte of rgb) this.byte(byte); }
+    color(rgb) {
+        const alpha=rgb.length===4?rgb[3]:255;
+        this.flag(alpha!==255);if(alpha!==255)this.byte(alpha);
+        for(const byte of rgb.slice(0,3))this.byte(byte);
+    }
 }
 
 function colorBytes(value) {
-    const color = new pdg.Color(value);
-    if (color.alpha !== 1) throw new Error('Use .skrbl for translucent polygon colors');
-    return [color.red,color.green,color.blue].map(n => Math.round(n*255));
+    const color = Colors.toColor(value);
+    const bytes=[color.red,color.green,color.blue].map(n => Math.round(n*255));
+    if(color.alpha!==1)bytes.push(Math.round(color.alpha*255));
+    return bytes;
 }
 function exportPolygonBinary(shapes) {
     const polygons = [];
@@ -211,6 +217,7 @@ function exportPolygonBinary(shapes) {
         }
         if (shape.constructor.name !== 'Polygon')
             throw new Error('PDG pose export supports polygons and polygon groups. Save other shapes as .skrbl.');
+        if (shape.fillGradient || shape.blendMode) throw new Error('Use native drawing encoding for gradients and blend modes');
         const points=shape.points.map(p => {const q=parent(rotate(p));return [q.x,q.y];});
         polygon(points,shape.fillColor); // validate before writing any file
         polygons.push({ points, fill: shape.fillColor ? colorBytes(shape.fillColor) : null,
@@ -223,7 +230,7 @@ function exportPolygonBinary(shapes) {
     const body=new Writer();body.byte(5);body.uint(polygons.length);
     for (const item of polygons) {
         body.byte(6);body.flag(true);
-        const changedStroke=item.stroke && item.stroke.some(n=>n!==0);
+        const changedStroke=item.stroke && (item.stroke.length===4 || item.stroke.some(n=>n!==0));
         body.flag(changedStroke);if (changedStroke) body.color(item.stroke);
         body.flag(Boolean(item.fill));if (item.fill) body.color(item.fill);
         for (let i=0;i<5;++i) body.flag(false);
@@ -284,10 +291,14 @@ function fromBase64(value) {
 function fromBinary(bytes) {
     try { return fromPolygonBinary(bytes); }
     catch (polygonError) {
+        try { return require('./pdg-editable-import')(bytes,Reader); }
+        catch (editableError) { /* Retain unsupported content without changing its appearance. */ }
         const native = decodeNative(bytes), bounds=native.getBounds();
         const width=Math.max(1,Math.ceil(bounds.right)),height=Math.max(1,Math.ceil(bounds.bottom));
         if (![width,height].every(n=>Number.isFinite(n)&&n<=100000)) throw new Error('Invalid drawing bounds');
-        return document([{type:'NativeDrawing',data:{type:'NativeDrawing',stream:toBase64(bytes),x:0,y:0,rotation:0}}],[width,height]);
+        const result=document([{type:'NativeDrawing',data:{type:'NativeDrawing',stream:toBase64(bytes),x:0,y:0,rotation:0}}],[width,height]);
+        result.importWarnings=['Some drawing features were retained as native artwork and cannot be ungrouped'];
+        return result;
     }
 }
 function exportBinary(shapes) {

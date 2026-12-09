@@ -1,3 +1,4 @@
+const {toColor}=require('./colors');
 const View = require('./index').View;
 const Tools = require('./tools');
 
@@ -11,11 +12,11 @@ class ToolPaletteView extends View {
         this.setID(ToolPaletteView.TOOL_PALETTE_VIEW_ID);
         this.layoutParts();
     }
-    slotWidth() { return Math.min(50,this.getViewArea().width()/Object.keys(Tools.TOOLS).length); }
+    slotWidth() { return Math.min(50,this.getViewArea().width()/Tools.getToolList().length); }
     layoutParts() {
         this.clickableParts=[];
         const r=this.getViewArea(), w=this.slotWidth();
-        Object.values(Tools.TOOLS).forEach((tool,i)=>
+        Tools.getToolList().forEach((tool,i)=>
             this.addClickablePart(new pdg.Rect(i*w,0,(i+1)*w,r.height()),i+1));
     }
     viewAreaChanged(previous) {
@@ -31,14 +32,18 @@ class ToolPaletteView extends View {
         const line=new pdg.Attributes().lineColor(new pdg.Color('#334155')).lineThickness(2);
         const point=(x,y)=>new pdg.Point(x,y);
         const segment=(x,y,a,b,attrs=line)=>drawing.addLine(point(x,y),point(a,b),attrs);
-        const label=value=>drawing.addText(value,new pdg.Rect(5,9,45,43),
-            new pdg.Attributes().textSize(26).textStyle(pdg.textStyle_Centered).fillColor(new pdg.Color('#334155')));
         switch(tool) {
             case Tools.TOOLS.SELECT:
                 segment(15,10,15,37);segment(15,10,35,29);segment(15,37,23,29);segment(23,29,35,29);break;
             case Tools.TOOLS.ZOOM:
                 drawing.addEllipse(point(21,21),10,10,line);segment(29,29,40,40);
                 segment(16,21,26,21);segment(21,16,21,26);break;
+            case Tools.TOOLS.SCISSORS:
+                drawing.addEllipse(point(15,33),5,5,line);drawing.addEllipse(point(35,33),5,5,line);
+                segment(18,29,37,10);segment(32,29,13,10);break;
+            case Tools.TOOLS.BONE:
+                segment(12,38,38,12);segment(12,38,14,24);segment(14,24,38,12);
+                drawing.addEllipse(point(12,38),3,3,line);drawing.addEllipse(point(38,12),2,2,line);break;
             case Tools.TOOLS.LINE: segment(10,37,40,12);break;
             case Tools.TOOLS.CIRCLE: drawing.addEllipse(point(25,25),14,14,line);break;
             case Tools.TOOLS.OVAL: drawing.addEllipse(point(25,25),18,11,line);break;
@@ -73,13 +78,20 @@ class ToolPaletteView extends View {
                     segment(x,y,a,b);segment(x,y,c,d);
                 }break;
             case Tools.TOOLS.FILL_COLOR:
-                drawing.addRect(new pdg.Rect(12,12,38,38),new pdg.Attributes().fillColor(new pdg.Color(color)).lineColor(new pdg.Color('#334155')).lineThickness(1));break;
-            case Tools.TOOLS.LINE_COLOR: segment(10,25,40,25,new pdg.Attributes().lineColor(new pdg.Color(color)).lineThickness(4));break;
+                drawing.addRect(new pdg.Rect(12,12,38,38),new pdg.Attributes().fillColor(toColor(color)).lineColor(new pdg.Color('#334155')).lineThickness(1));break;
+            case Tools.TOOLS.LINE_COLOR: segment(10,25,40,25,new pdg.Attributes().lineColor(toColor(color)).lineThickness(4));break;
             case Tools.TOOLS.LINE_WIDTH:
                 [1,2,3.5,5].forEach((n,i)=>segment(12,13+i*8,38,13+i*8,new pdg.Attributes().lineColor(new pdg.Color('#334155')).lineThickness(n)));break;
             case Tools.TOOLS.SMOOTHNESS:
                 for(let x=10;x<40;x+=2) segment(x,25+5*Math.sin(x*.4),x+2,25+5*Math.sin((x+2)*.4));break;
-            case Tools.TOOLS.HELP:label('?');break;
+            case Tools.TOOLS.HELP: {
+                const hook=new pdg.Spline(pdg.spline_CubicBezier);
+                hook.addSegment(point(16,18),point(16,7),point(36,7),point(36,18));
+                hook.addSegment(point(36,18),point(36,25),point(25,25),point(25,32));
+                drawing.addSpline(hook,line);
+                drawing.addEllipse(point(25,39),1.8,1.8,new pdg.Attributes().fillColor(new pdg.Color('#334155')));
+                break;
+            }
         }
         const surface=pdg.gfx.createOffscreenPort(new pdg.Rect(100,100));
         if (!surface) throw new Error('Cannot create toolbar rendering surface');
@@ -107,7 +119,7 @@ class ToolPaletteView extends View {
         const r=this.getViewArea(),w=this.slotWidth(),manager=this.controller.getToolManager();
         const selected=this.controller.getDrawing().getShapes().find(s=>s.selected);
         port.drawRect(r,new pdg.Attributes().fillColor(new pdg.Color('#eef2f6')));
-        Object.values(Tools.TOOLS).forEach((tool,i)=> {
+        Tools.getToolList().forEach((tool,i)=> {
             const x=r.left+i*w;
             const pressed=tool===this.pressedTool && tool===this.hoverTool;
             const hovered=tool===this.hoverTool,active=tool===this.activeTool;
@@ -123,7 +135,7 @@ class ToolPaletteView extends View {
     }
     updateHover(point) {
         const r=this.getViewArea();
-        const tool=point && this.pointInViewArea(point) ? Object.values(Tools.TOOLS)[Math.floor((point.x-r.left)/this.slotWidth())] : null;
+        const tool=point && this.pointInViewArea(point) ? Tools.getToolList()[Math.floor((point.x-r.left)/this.slotWidth())] : null;
         if(tool!==this.hoverTool){this.hoverTool=tool;this.hoverStarted=Date.now();}
     }
     drawHover(port) {
@@ -131,7 +143,7 @@ class ToolPaletteView extends View {
         const name=Tools.TOOL_NAMES[this.hoverTool],key=Object.keys(Tools.TOOL_SHORTCUTS).find(k=>Tools.TOOL_SHORTCUTS[k]===this.hoverTool);
         const text=name+(key?' ('+key+')':''),r=this.getViewArea();
         const width=port.getTextWidth(text,13)+16;
-        const index=Object.values(Tools.TOOLS).indexOf(this.hoverTool);
+        const index=Tools.getToolList().indexOf(this.hoverTool);
         const x=Math.max(r.left,Math.min(r.left+index*this.slotWidth(),r.right-width));
         port.drawRoundedRect(new pdg.Rect(x,r.bottom+4,x+width,r.bottom+28),4,
             new pdg.Attributes().fillColor(new pdg.Color('#f8fafc')).lineColor(new pdg.Color('#94a3b8')).lineThickness(1));

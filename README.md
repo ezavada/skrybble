@@ -9,6 +9,7 @@ undo/redo, draw-order control, and persistent `.skrbl` documents.
 
 ### Drawing Tools
 - **Select Tool** (`Esc`) - Select and manipulate existing shapes
+- **Bone Tool** (`B`) - Draw a PDG rig, attach selected artwork, and edit bone endpoints
 - **Line Tool** (`\\`) - Draw straight lines
 - **Freehand Tool** (`N`) - Draw freehand curves (auto-converts to Cardinal Spline)
 - **Cardinal Spline Tool** (`S`) - Create smooth curves through control points
@@ -29,13 +30,15 @@ undo/redo, draw-order control, and persistent `.skrbl` documents.
 - **Help Tool** (`?`) - Display keyboard shortcuts
 
 ### Canvas Navigation
+- The canvas overlay shows the selected entity type and dimensions in document pixels: line length, circle radius, or original width × height. Multiple selections show their count and combined bounds.
 - New documents use a **1024 × 1024** logical canvas; imported PDG drawings retain their canvas dimensions. 100% zoom is 1:1.
 - Use the **Pan tool** (`H`) or hold **Space** while dragging to pan.
 - Scroll the mouse wheel/trackpad to zoom in and out; no modifier is required.
-- The **Magnifier tool** (beside Pan) zooms in on click; **Right-click** or **Shift/Option/Control-click** zooms out.
-- **Z** zooms in; **Shift+Z** zooms out. Zoom keeps the selection center at its
-  current screen position; without a selection, it keeps the point under the cursor
-  fixed (or the viewport center when the cursor is outside the drawing area).
+- The **Magnifier tool** (beside Pan) zooms in on click; **Right-click** or **Shift/Option/Control-click** zooms out. It always focuses the clicked point, regardless of selection.
+- **Z** zooms in; **Shift+Z** zooms out. Zoom keeps the point under the cursor
+  fixed when it is inside the selected objects' combined bounds. Outside those
+  bounds, zoom focuses the selection center. Without a selection, zoom follows
+  the cursor (or the viewport center when the cursor is outside the drawing area).
 - **Ctrl/Cmd + 0** resets to 100% and centers the canvas.
 - Zoom ranges from **25% to 800%**. You can pan across the gray workspace
   even when the whole page fits. The camera can move beyond a page edge to preserve
@@ -95,12 +98,20 @@ load, duplicate, and undo.
 - Smart accumulation for nudges and draw order changes
 
 ### File Management
-- **Open** (`Cmd/Ctrl+O`) - Load `.skrbl`, `.pdgdrawing`, or `.drawing.json` drawings
+- **Open** (`Cmd/Ctrl+O`) - Load `.skrbl`, `.svg`, `.pdgdrawing`, or `.drawing.json` drawings
 - **Save** (`Cmd/Ctrl+S`) - Save to the current document filename
 - **Save As** (`Cmd/Ctrl+Shift+S`) - Choose `.skrbl` or native `.pdgdrawing` output
-- **Load** - Specify filename on command line to load on startup
+- **Load** - Specify a positional filename or `--input FILE` to load on startup
+- **Output** - `--output FILE.skrbl` or `--output FILE.pdgdrawing` sets the save destination after loading
+- **Batch curves** - `--convert-curves` selects all, runs the normal Convert to Curves operation, saves to `--output`, then exits. Requires an existing input and a separate output path.
 - Auto-generates timestamped filename if none specified
 - JSON-based file format preserves all shape properties and stores each unique embedded image once
+
+```sh
+./skrybble --input pose.ink.svg --output r3/pose.pdgdrawing --convert-curves
+```
+
+Launch options also accept `--input=FILE` and `--output=FILE`. Paths containing spaces must be quoted. Without `--convert-curves`, the editor stays open and the supplied output path is used by Save.
 
 ## File Structure
 
@@ -129,7 +140,7 @@ skrybble/
 ### Running the Application
 
 ```bash
-# macOS (Apple silicon): downloads and verifies PDG v1.2.0 on first run
+# Downloads and verifies the pinned PDG v1.3.0 runtime on first use
 ./skrybble
 
 # Load an existing file
@@ -140,10 +151,13 @@ skrybble/
 .\skrybble.ps1 -- drawing.skrbl
 ```
 
+The application and vendored MVC framework use public PDG v1.3.0. The desktop
+launchers pin the macOS arm64 and Windows x64 release archives and verify their
+SHA-256 hashes. No sibling PDG checkout is required.
+
 ### Web build
 
-The web build downloads the pinned PDG `v1.2.0` Emscripten/Wasm32 release on
-first use, verifies its SHA-256, and caches it under `.pdg/`:
+Build with the pinned public PDG v1.3.0 Emscripten/Wasm32 runtime:
 
 ```bash
 ./tools/build-web.sh
@@ -163,15 +177,14 @@ SHA-256 before use. Set `PDG_CACHE_DIR` to share that cache between clones, or
 `PDG_EXECUTABLE` to test with an already installed runtime. Pass
 `--refresh-pdg` (or `-RefreshPdg` in PowerShell) to use and replace the cached release.
 
-The wide-stroke renderer fix is currently in `pdg-devel`; pinned PDG 1.2 binaries
-still have OpenGL line-width limits. For native development, build that checkout
-and launch with `PDG_EXECUTABLE=/path/to/pdg-devel/pdg ./skrybble`. For the browser,
-set `PDG_WASM_DIR` to its rebuilt WASM artifacts when running `tools/build-web.sh`.
+The pinned PDG 1.3 runtime includes wide-stroke rendering, native Drawing codecs,
+and `AnimationRig` support on desktop and in the browser.
 
 
 ### Selecting a development PDG runtime
 
 Desktop launchers and browser builds use the pinned public release by default.
+Select development mode to test changes in PDG itself.
 To use an already built sibling `../pdg-devel` checkout:
 
 ```bash
@@ -205,7 +218,86 @@ Use `PDG_SOURCE=release` or unset `PDG_SOURCE` to return to the pinned release.
 is rejected in development mode. Runtime selection does not change vendored
 JavaScript framework sources.
 
+### Select All and Joining Paths
+
+**Cmd/Ctrl+A** selects every top-level object. In point-selection mode, it selects
+all anchors and handles on the already-selected editable paths. During text
+editing it selects the text instead.
+
+**Cmd/Ctrl+J** joins two or more selected open paths of the same type. Lines and
+existing polylines join into one straight, editable Polyline; Cardinal/freehand
+splines remain Cardinal splines and Bézier splines remain Bézier splines.
+The command repeatedly joins the nearest free endpoints, reversing paths when
+needed. Endpoints within **0.25 document pixels** weld at their midpoint; larger
+gaps receive a straight segment or a tangent-following spline segment. Existing
+curve segments are preserved, apart from the tiny endpoint/handle adjustments
+needed for welding. Cardinal joins store tangent corrections to retain their
+original curves while keeping Cardinal point editing.
+
+The result stays open, uses the first selected object's style in drawing order,
+and replaces that object at its drawing position. Joining is one undo step.
+Mixed path types, closed paths, polygons and other objects produce a message
+without changing the drawing. Curve fitting and ink tracing now use **Cmd/Ctrl+L**.
+
+### Partial point selection and scissors
+
+In Select mode, Option-click a point or Option-drag a marquee to select points
+within already-selected polygons, polylines, cardinal/freehand paths or Bézier paths.
+Shift+Option adds points; Control+Option toggles them. Selected points turn blue
+and remain selected after Option is released. A normal selection click returns
+to whole-object selection. Two-point Line objects and primitive resize/radius
+handles do not participate.
+
+Copy/Cut requires at least two adjacent anchors; curve handles travel with the
+selected segments. Disconnected runs paste as separate editable fragments.
+Partial polygon copies are open and stroke-only; copying all vertices keeps the
+closed, filled polygon. Option+Cmd+C/X (Option+Ctrl+C/X on Windows/Linux) closes
+polygon fragments with at least three anchors. Cut reconnects surviving anchors,
+removing the source if too few remain. Isolated anchors and tangent-only
+selections can be nudged, but cannot be copied or cut as drawable fragments.
+
+**Cmd/Ctrl+L** fits editable Bézier curves to consecutive runs of selected
+anchors using the current Smoothness level (higher levels allow a looser fit).
+With no selected run, it fits all points on each selected path and replaces that
+path with the curve, preserving its style and closure. With selected runs on a
+polygon or freehand line, it removes those anchors, reconnects the remaining
+shape, and adds each fitted run as a separate, open, stroke-only curve. A source
+with too few remaining anchors is removed. Selected runs on an existing Bézier
+curve stay attached, preserving unselected segments. Each run keeps its endpoints.
+The fitted anchors remain selected, and the command is one undo step. Isolated
+points or tangent handles alone count as no selected run. Two-point Line objects
+are unaffected.
+
+For a whole filled polygon with no outline stroke, Cmd/Ctrl+L also checks whether
+its geometry looks like a thin ink ribbon. Ink ribbons become centerline Bézier
+strokes using the polygon's fill color and an estimated width for each branch.
+Junctions split into separate curves, while loops remain connected. Compact
+filled regions keep the normal outline-fitting behavior; partial point runs are
+unchanged. This works on imported v5 line-art polygons without needing conversion
+metadata, and the entire conversion remains one undo step.
+Each resulting ink curve must have an arc length at least five times its
+estimated stroke width; a two-anchor curve is valid. Rejected branches stay as
+filled polygon regions; if none qualify, the original polygon remains unchanged.
+Ink fitting error is capped at the estimated stroke width, while lower Smoothness
+settings still apply, so smoothing does not erase bends in narrow ribbons.
+
+The Scissors tool (**C**) operates on already-selected paths, excluding two-point
+Line objects and primitive shapes. Click an edge/curve segment to remove it, or
+drag a straight cutting line to remove every crossed segment. Drag-cut polygon
+fragments with at least three vertices close automatically and keep their fill
+and stroke; smaller fragments and cut curves remain open paths. Clicking a
+single segment opens the path. Each gesture is one undo step. Curve fragments retain
+their geometry, including when cardinal paths become cubic Bézier fragments.
+
 ### Keyboard Shortcuts
+
+Shortcuts and held canvas controls use PDG v1.3 input actions with normalized
+physical keys. Space pans, Shift constrains gestures, and Shift/Option/Control
+reverse the magnifier. Command chords take precedence over tool shortcuts.
+Text editing and picker controls retain MVC Unicode input. Their modal input
+context suppresses canvas shortcuts and rearms held controls after release;
+focus loss clears held state. Shortcuts, including arrow nudging, reordering
+and deletion, retain OS key repeat.
 
 #### Tool Selection
 
@@ -235,6 +327,9 @@ Skrybble-specific tools use the additional shortcuts shown here.
 | ? | Help |
 
 #### Editing & Navigation
+- `Cmd/Ctrl+A` - Select all objects, points, or text in the active editing mode
+- `Cmd/Ctrl+J` - Join matching open lines or spline paths
+- `Cmd/Ctrl+L` - Fit curves or trace ink centerlines using current Smoothness
 - `Tab` - Select next shape (backward in draw order)
 - `Shift+Tab` - Select previous shape (forward in draw order)
 - `Delete` / `Backspace` - Delete selected shapes (or remove last point while drawing multi-point shapes)
@@ -296,11 +391,45 @@ Skrybble-specific tools use the additional shortcuts shown here.
 4. Shape automatically converts to an editable Cardinal Spline
 
 #### Importing Images and Drawings
-1. Select the Image tool (`I`) and choose an image or `.skrbl` drawing in the platform file dialog
+1. Select the Image tool (`Shift+I`) and choose an image, SVG, `.skrbl` or PDG drawing in the platform file dialog
 2. For an image, click the canvas to use its intrinsic dimensions or drag to choose its bounds
-3. A `.skrbl` drawing is imported as one group centered at the mouse position
+3. An imported drawing is placed as one editable group centered at the mouse position
 4. Use the Select tool to move, resize, rotate, reorder, group, copy, or delete imported content
 5. Image bytes are embedded when the drawing is saved, so the original files are no longer required
+
+#### Editable SVG Import
+Open an `.svg` with **Cmd/Ctrl+O**, pass its filename on the command line, or use
+**Shift+I** to place it in the current drawing. Opening uses the SVG canvas and
+viewBox; placing preserves the current canvas and adds an editable group as one
+undo step. Ungroup to edit individual objects. Saving defaults to a new `.skrbl`
+filename, preserving the original SVG; SVG export is not provided.
+
+Paths (including relative commands, cubic/quadratic Béziers and elliptical
+arcs), polygons, polylines, lines, rectangles, circles and ellipses become editable
+polygons or Bézier paths. Group transforms, viewBox alignment, inherited/inline
+paint styles and opacity are applied. Compound even-odd paths preserve holes;
+curved compound fills are approximated as editable polygons with separate strokes.
+The t-pose full-color and ink SVG fixtures import without warnings and retain their vertices.
+
+Text becomes editable Text objects with font family, size, bold/italic, alphabetic
+baseline, text anchor and rotation. Linear and centered circular radial gradient
+fills use PDG gradients and survive movement, grouping, copy/paste, undo and
+`.skrbl` save/reopen. The solid fill picker replaces an imported gradient with a
+solid color; gradient-stop editing is not yet exposed. Native `.pdgdrawing` export
+preserves their appearance through PDG's drawing codec. Multiply and screen on
+individual objects map to PDG blend modes; these are not SVG masks.
+
+Import notifications report omitted or approximated features, including CSS
+stylesheets/classes, images, use/symbol references, masks, clipping, filters,
+patterns, gradient strokes, unsupported colors, custom stroke caps/joins/dashes,
+compound nonzero winding fills and nested viewports. Multi-stop and repeat/reflect
+gradients use endpoint colors and pad; elliptical or off-center radial gradients
+are approximated with a centered circle. Text spans are flattened to one object;
+per-character positioning, text strokes, spacing, alternate baselines and skewed
+or nonuniform text transforms are reported. Group opacity is applied per object;
+group blend modes and other blend modes are reported as unsupported. Scripts,
+external resources and event handlers are never executed. Malformed files and
+DOCTYPE declarations/custom entities fail without replacing the current drawing.
 
 #### Text
 1. Select **Text** (`T`) and click inside the page.
@@ -446,16 +575,20 @@ Each shape implements:
 
 ## Dependencies
 
-- **PDG v1.2.0** - Pinned public runtime; downloaded by the portable launcher
-- **PDG MVC Framework** - Required public-tag sources are vendored with license and provenance
+- **PDG v1.3.0** - Public desktop and browser releases are pinned with SHA-256 hashes in `tools/pdg-release.env`
+- **PDG MVC Framework** - Matching v1.3.0 sources are vendored with license and provenance
 - **Node.js APIs** - Supplied by the PDG runtime for filesystem operations and modules
 - **Native Graphics** - PDG provides cross-platform window and drawing
 
 ## Verification
 
 ```sh
-./skrybble tests/smoke.js
-./skrybble tests/unit.js
+for suite in smoke unit points bones cursors shutdown join-paths pdg-drawing \
+    ink-centerlines svg-import pdg-editable-import launch-conversion; do
+    ./skrybble "tests/$suite.js" || exit 1
+done
+node tests/launch-options.js
+python3 tests/test_runtime_selection.py
 ./tools/build-web.sh
 node tests/browser.cjs
 ```
@@ -466,6 +599,11 @@ grouping/ungrouping, text/undo/persistence, captured picker input, layout, and r
 pixels. The browser suite uses Chrome's debugging pipe with no npm dependencies.
 Set `CHROME` to your Chrome executable on non-macOS systems; optionally set
 `SKRYBBLE_SCREENSHOT` to save its final canvas screenshot.
+
+Default tests use the committed `t-pose` fixtures and
+`bad-ribbon`. Regenerate the derived PDG fixtures with
+`./skrybble tools/generate-pose-fixtures.js`.
+Wider native corpus checks are opt-in with `PDG_POSE_DIR` or `PDG_R2_DIR`.
 
 ## Recent Updates
 
@@ -556,7 +694,7 @@ Open the pose converter's `.pdgdrawing` or `.drawing.json` files with Ctrl/Cmd+O
 or pass a file to the launcher:
 
 ```sh
-./skrybble ../v5-pose-library/drawings/t-pose-000-v5-tank-yoga-shaded.pdgdrawing
+./skrybble tests/fixtures/t-pose.flat.pdgdrawing
 ```
 
 Shift+I also accepts these files and places their polygons as a group in the
@@ -571,25 +709,66 @@ extents. Opening an import fits its page in the viewport; saving writes a `.skrb
 document beside the import and preserves page dimensions, leaving the source
 PDG file unchanged. Existing `.skrbl` files without canvas metadata use 1024 × 1024.
 
-The portable pose reader supports polygon snapshots v4/v5 with flat fills and
-solid/no strokes, including all converted poses. Current development runtimes
-also restore other native artwork through PDG’s full codec. Invalid files leave
-the current document unchanged.
+The portable pose reader supports flat polygon snapshots v4/v5. A recursive
+reader also imports nested v4/v5/v6 drawings as editable Groups containing polygons, lines and Cardinal/Bézier paths.
+Shared drawing references become independent editable objects. Nested destination
+rectangles, affine transforms, opacity and supported gradients/blend modes are
+preserved. Select the imported group and use **Cmd/Ctrl+Shift+G** to ungroup it;
+repeat for nested groups. Single-child drawing wrappers are collapsed on import.
+Invalid files leave the current document unchanged.
 
 Use **Ctrl/Cmd+Shift+S** to Save As `.pdgdrawing` on desktop or download the
 binary stream in the browser. After Save As, Ctrl/Cmd+S saves that format again.
 Native export preserves polygons, curves, primitives, text, images, attributes,
-and nested groups when running a current `pdg-devel` runtime. Images are embedded;
+and nested groups with the pinned PDG 1.3 runtime. Images are embedded;
 font files must be installed on the receiving system. Pose polygons stay fully
-editable. Other native drawings reopen as retained artwork that can be moved,
-rotated, duplicated and grouped, and can also be saved inside `.skrbl` documents.
+editable, as do supported nested native drawings. Files containing unsupported
+features such as embedded images, native fonts/text, clipping or other effects
+reopen as retained artwork that can be moved, rotated, duplicated and grouped,
+and saved inside `.skrbl` documents. An import notification explains when this
+fallback prevents Ungroup, rather than silently treating the drawing as a group.
 
-Select `PDG_SOURCE=devel` to use a built sibling `pdg-devel` runtime; an explicit
-`PDG_EXECUTABLE` takes precedence.
-The pinned PDG 1.2 runtime supports polygon pose exchange. For complete native
-export/import on desktop, build `pdg-devel` or launch with
-`PDG_EXECUTABLE=/path/to/pdg-devel/pdg ./skrybble`. For the browser, rebuild with
-`PDG_WASM_DIR=/path/to/pdg-devel/build/wasm/wasm32/release ./tools/build-web.sh`.
+The default desktop launcher and web build include the PDG 1.3 native Drawing
+codec; no development runtime is required for complete native export/import.
 Native streams omit editor canvas dimensions; reopening derives the page size
 from the artwork bounds. `.skrbl` retains the editor canvas and shape-specific
 editing information.
+
+### Bone authoring (PDG 1.3)
+
+Use **B** and drag from root to tip. The first bone is named `root`. Starting
+anywhere on an existing bone creates a child at that position; starting in empty
+space creates another root. Selected artwork becomes a Part bound to the new
+bone, keeping its placement, and is then deselected. Drawing a bare skeleton
+requires no artwork selection.
+
+New bones other than `root` open an inline name field. Press Enter to accept or
+Escape to keep the generated name. Names must be nonempty and unique. With the
+Select tool, drag an endpoint to edit the bind pose, or double-click a bone to
+rename it. Select an endpoint and press Enter to rename later. The first `root`
+keeps its name. Delete removes the selected bone and descendants, leaving artwork
+unbound. Bone edits, names, and attachments support undo/redo.
+
+Save as **.skrbl** to preserve the native serialized `AnimationRig`, editable
+artwork, and Part bindings. Rig documents use `skrbl-v0.0.5`; drawings without
+bones retain v0.0.4. **.pdgdrawing** exports contain artwork only. Skeletons, bone
+names, and endpoint handles are editor overlays and are excluded from exports.
+Dragging a connected endpoint applies IK only to its immediate parent, keeping
+that parent's root fixed and preserving lengths and attachment positions. The
+parent's descendants and their artwork follow its rotation during the preview
+and after release; ancestors stay fixed. An unreachable target projects onto
+the attachment's reachable circle. Unconnected endpoints remain editable for
+changing bone lengths. Attached artwork follows endpoint edits without scaling.
+
+Bone authoring uses `AnimationRig` from the pinned PDG 1.3 release. It is
+available with the default desktop launcher and web build.
+
+Starting a new bone on an existing child's parent connection creates a sibling,
+sharing that child's parent and connection point. **Shift-drag** a child start
+to slide its whole subtree along the parent segment; it cannot detach or rotate
+the parent. An unattached start stays fixed with Shift. **Shift-drag** a tip to
+resize and rotate that bone without parent IK. Descendant attachment positions
+follow proportionally along its new length, and descendant lengths stay fixed.
+When a parent tip overlaps a child start, select the parent first to Shift-drag
+its tip; otherwise the child connection takes precedence. Releasing Shift
+restores the normal immediate-parent IK behavior during the same drag.

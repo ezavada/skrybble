@@ -108,7 +108,7 @@ load, duplicate, and undo.
 - JSON-based file format preserves all shape properties and stores each unique embedded image once
 
 ```sh
-PDG_SOURCE=devel ./skrybble --input pose.ink.svg --output r3/pose.pdgdrawing --convert-curves
+./skrybble --input pose.ink.svg --output r3/pose.pdgdrawing --convert-curves
 ```
 
 Launch options also accept `--input=FILE` and `--output=FILE`. Paths containing spaces must be quoted. Without `--convert-curves`, the editor stays open and the supplied output path is used by Save.
@@ -140,30 +140,27 @@ skrybble/
 ### Running the Application
 
 ```bash
-# Current v1.3 candidate: use a built sibling pdg-devel checkout
-PDG_SOURCE=devel ./skrybble
+# Downloads and verifies the pinned PDG v1.3.0 runtime on first use
+./skrybble
 
 # Load an existing file
-PDG_SOURCE=devel ./skrybble -- drawing.skrbl
+./skrybble -- drawing.skrbl
 
 # Windows PowerShell
-$env:PDG_SOURCE = "devel"
 .\skrybble.ps1
 .\skrybble.ps1 -- drawing.skrbl
 ```
 
-The current application and vendored MVC framework require PDG v1.3. Until
-v1.3 is published, use `PDG_SOURCE=devel` (or an explicit `PDG_EXECUTABLE`).
-The release manifest still records v1.2.0; the launcher's default release mode
-is unsuitable for this candidate. Final v1.3 asset hashes will be pinned after
-release artifacts are available.
+The application and vendored MVC framework use public PDG v1.3.0. The desktop
+launchers pin the macOS arm64 and Windows x64 release archives and verify their
+SHA-256 hashes. No sibling PDG checkout is required.
 
 ### Web build
 
-For the v1.3 candidate, build with the local Emscripten/Wasm32 artifacts:
+Build with the pinned public PDG v1.3.0 Emscripten/Wasm32 runtime:
 
 ```bash
-PDG_SOURCE=devel ./tools/build-web.sh
+./tools/build-web.sh
 python3 -m http.server --directory dist 8080
 ```
 
@@ -180,16 +177,14 @@ SHA-256 before use. Set `PDG_CACHE_DIR` to share that cache between clones, or
 `PDG_EXECUTABLE` to test with an already installed runtime. Pass
 `--refresh-pdg` (or `-RefreshPdg` in PowerShell) to use and replace the cached release.
 
-The wide-stroke renderer fix is currently in `pdg-devel`; pinned PDG 1.2 binaries
-still have OpenGL line-width limits. For native development, build that checkout
-and launch with `PDG_EXECUTABLE=/path/to/pdg-devel/pdg ./skrybble`. For the browser,
-set `PDG_WASM_DIR` to its rebuilt WASM artifacts when running `tools/build-web.sh`.
+The pinned PDG 1.3 runtime includes wide-stroke rendering, native Drawing codecs,
+and `AnimationRig` support on desktop and in the browser.
 
 
 ### Selecting a development PDG runtime
 
-Desktop launchers and browser builds retain the pinned public release default;
-select development mode for this v1.3 candidate.
+Desktop launchers and browser builds use the pinned public release by default.
+Select development mode to test changes in PDG itself.
 To use an already built sibling `../pdg-devel` checkout:
 
 ```bash
@@ -580,8 +575,8 @@ Each shape implements:
 
 ## Dependencies
 
-- **PDG v1.3 candidate** - Use the local development runtime until final release assets are pinned
-- **PDG MVC Framework** - Matching v1.3 candidate sources are vendored with license and provenance
+- **PDG v1.3.0** - Public desktop and browser releases are pinned with SHA-256 hashes in `tools/pdg-release.env`
+- **PDG MVC Framework** - Matching v1.3.0 sources are vendored with license and provenance
 - **Node.js APIs** - Supplied by the PDG runtime for filesystem operations and modules
 - **Native Graphics** - PDG provides cross-platform window and drawing
 
@@ -590,11 +585,11 @@ Each shape implements:
 ```sh
 for suite in smoke unit points bones cursors shutdown join-paths pdg-drawing \
     ink-centerlines svg-import pdg-editable-import launch-conversion; do
-    PDG_SOURCE=devel ./skrybble "tests/$suite.js" || exit 1
+    ./skrybble "tests/$suite.js" || exit 1
 done
 node tests/launch-options.js
 python3 tests/test_runtime_selection.py
-PDG_SOURCE=devel ./tools/build-web.sh
+./tools/build-web.sh
 node tests/browser.cjs
 ```
 
@@ -607,7 +602,7 @@ Set `CHROME` to your Chrome executable on non-macOS systems; optionally set
 
 Default tests use the committed `t-pose` fixtures and
 `bad-ribbon`. Regenerate the derived PDG fixtures with
-`PDG_SOURCE=devel ./skrybble tools/generate-pose-fixtures.js`.
+`./skrybble tools/generate-pose-fixtures.js`.
 Wider native corpus checks are opt-in with `PDG_POSE_DIR` or `PDG_R2_DIR`.
 
 ## Recent Updates
@@ -725,7 +720,7 @@ Invalid files leave the current document unchanged.
 Use **Ctrl/Cmd+Shift+S** to Save As `.pdgdrawing` on desktop or download the
 binary stream in the browser. After Save As, Ctrl/Cmd+S saves that format again.
 Native export preserves polygons, curves, primitives, text, images, attributes,
-and nested groups when running a current `pdg-devel` runtime. Images are embedded;
+and nested groups with the pinned PDG 1.3 runtime. Images are embedded;
 font files must be installed on the receiving system. Pose polygons stay fully
 editable, as do supported nested native drawings. Files containing unsupported
 features such as embedded images, native fonts/text, clipping or other effects
@@ -733,17 +728,13 @@ reopen as retained artwork that can be moved, rotated, duplicated and grouped,
 and saved inside `.skrbl` documents. An import notification explains when this
 fallback prevents Ungroup, rather than silently treating the drawing as a group.
 
-Select `PDG_SOURCE=devel` to use a built sibling `pdg-devel` runtime; an explicit
-`PDG_EXECUTABLE` takes precedence.
-The pinned PDG 1.2 runtime supports polygon pose exchange. For complete native
-export/import on desktop, build `pdg-devel` or launch with
-`PDG_EXECUTABLE=/path/to/pdg-devel/pdg ./skrybble`. For the browser, rebuild with
-`PDG_WASM_DIR=/path/to/pdg-devel/build/wasm/wasm32/release ./tools/build-web.sh`.
+The default desktop launcher and web build include the PDG 1.3 native Drawing
+codec; no development runtime is required for complete native export/import.
 Native streams omit editor canvas dimensions; reopening derives the page size
 from the artwork bounds. `.skrbl` retains the editor canvas and shape-specific
 editing information.
 
-### Bone authoring (PDG 1.3 development runtime)
+### Bone authoring (PDG 1.3)
 
 Use **B** and drag from root to tip. The first bone is named `root`. Starting
 anywhere on an existing bone creates a child at that position; starting in empty
@@ -769,9 +760,8 @@ and after release; ancestors stay fixed. An unreachable target projects onto
 the attachment's reachable circle. Unconnected endpoints remain editable for
 changing bone lengths. Attached artwork follows endpoint edits without scaling.
 
-Bone authoring requires a PDG runtime containing `AnimationRig`; use
-`PDG_SOURCE=devel ./skrybble` or set `PDG_EXECUTABLE` to that development build.
-For the web app, rebuild with a matching development WebAssembly runtime.
+Bone authoring uses `AnimationRig` from the pinned PDG 1.3 release. It is
+available with the default desktop launcher and web build.
 
 Starting a new bone on an existing child's parent connection creates a sibling,
 sharing that child's parent and connection point. **Shift-drag** a child start

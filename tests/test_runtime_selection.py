@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
-LAUNCHER = 'skrybble' if REPO.name == 'Skrybble' else 'gad4'
+LAUNCHER = 'skrybble'
 
 
 class RuntimeSelection(unittest.TestCase):
